@@ -236,6 +236,7 @@ class ResponseMetadataValidator:
                 metadata=None,
                 is_valid=False,
                 fragment_identity_valid=False,
+                primary_hint_valid=False,
                 topic_hints_valid=False,
                 fragment_hints_valid=False,
                 rejection_reasons=["metadata is None"],
@@ -254,6 +255,13 @@ class ResponseMetadataValidator:
 
         # 2. Fragment identity (fragment_key + helper)
         fragment_identity_valid = self._check_fragment_identity(
+            metadata, rejection_reasons
+        )
+
+        # [N.2.4] Validasi FORMAT primary_topic_hint, konsisten dengan
+        # topic/fragment hints. Hanya format; keberadaan target &
+        # confidence resolusi adalah urusan association_engine.
+        primary_hint_valid = self._check_primary_hint(
             metadata, rejection_reasons
         )
 
@@ -300,6 +308,7 @@ class ResponseMetadataValidator:
             metadata=metadata,
             is_valid=is_valid,
             fragment_identity_valid=fragment_identity_valid,
+            primary_hint_valid=primary_hint_valid,
             topic_hints_valid=topic_hints_valid,
             fragment_hints_valid=fragment_hints_valid,
             rejection_reasons=rejection_reasons,
@@ -342,6 +351,44 @@ class ResponseMetadataValidator:
                     f"helper_description '{helper}' has no word characters"
                 )
                 return False
+
+        return True
+
+    def _check_primary_hint(
+        self,
+        metadata: ResponseMetadata,
+        rejection_reasons: List[str],
+    ) -> bool:
+        """
+        [N.2.4] Validasi FORMAT primary_topic_hint.
+
+        Hanya memvalidasi format (panjang, karakter bermakna).
+        Keberadaan kandidat target, keunikan matching, confidence
+        resolusi, dan kesesuaian tipe target adalah urusan
+        association_engine._resolve_hint_semantic — BUKAN di sini.
+        Ini menjaga pemisahan METADATA VALIDITY vs TARGET RESOLUTION.
+
+        Empty primary_topic_hint = valid (LLM tidak memberi hint).
+        """
+        hint = (metadata.primary_topic_hint or "").strip()
+        if not hint:
+            # Tidak ada hint = valid (bukan error)
+            return True
+
+        # Cek panjang maksimum
+        if len(hint) > self._cfg.MAX_TOPIC_HINT_LENGTH:
+            rejection_reasons.append(
+                f"primary_topic_hint exceeds MAX_TOPIC_HINT_LENGTH "
+                f"({len(hint)} > {self._cfg.MAX_TOPIC_HINT_LENGTH})"
+            )
+            return False
+
+        # Cek karakter bermakna
+        if not re.search(r'\w', hint, re.UNICODE):
+            rejection_reasons.append(
+                f"primary_topic_hint '{hint}' has no word characters"
+            )
+            return False
 
         return True
 
@@ -634,3 +681,4 @@ class ResponseMetadataResolver:
             usable_topic_hints=[],
             usable_fragment_hints=[],
         )
+

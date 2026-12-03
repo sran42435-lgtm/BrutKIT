@@ -27,6 +27,35 @@ GraphEdgeDB sekarang memiliki kolom source_node_type & target_node_type
     - get_association_targets
     - get_cross_topic_association_candidates
 Backward compat: kolom nullable, query existing tidak terpengaruh.
+
+[BATCH M] PERSISTENCE DOMINANCE
+Tabel baru association_records untuk menyimpan hasil dominance ranking
+secara permanen. Berbeda dari graph_edges (relationship antar node),
+association_records menyimpan provenance ranking (PRIMARY/SECONDARY)
+suatu fragment terhadap sumber-sumber asosiatifnya.
+
+Fitur:
+    - Idempotent save: replace seluruh records per fragment_id
+    - Index pada fragment_id, (source_id, source_type), role
+    - Unique constraint pada (fragment_id, source_id, source_type)
+    - Mapper DB row → AssociationRecord Pydantic model
+    - 5 query methods untuk retrieval
+
+Schema:
+    association_records (
+        id VARCHAR PRIMARY KEY,           -- association_id (UUID)
+        fragment_id VARCHAR NOT NULL,     -- FK ke fragments
+        source_id VARCHAR NOT NULL,       -- FK ke topic_keys ATAU fragments
+        source_type VARCHAR NOT NULL,     -- TOPIC_KEY atau FRAGMENT
+        contribution_score FLOAT,         -- normalized score (untuk ranking)
+        raw_score FLOAT,                  -- pre-normalization score (untuk audit)
+        role VARCHAR NOT NULL,            -- PRIMARY atau SECONDARY
+        evidence TEXT,                    -- JSON array
+        label VARCHAR,
+        margin_over_runner_up FLOAT,
+        created_at DATETIME NOT NULL,
+        analysis_version VARCHAR
+    )
 """
 
 import json
@@ -39,7 +68,8 @@ from typing import Optional, List, Dict, Set, Tuple
 
 from sqlalchemy import (
     create_engine, Column, String, DateTime, Float, Integer, 
-    LargeBinary, JSON, ForeignKey, Index, Boolean, func, inspect, text, or_
+    LargeBinary, JSON, ForeignKey, Index, Boolean, func, inspect, text, or_,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import declarative_base, sessionmaker, relationship, Session
 from sqlalchemy.exc import SQLAlchemyError
@@ -237,6 +267,77 @@ class PendingStateDB(Base):
 
 
 # ==========================================
+# [BATCH M] ASSOCIATION RECORDS (Persistence Dominance)
+# ==========================================
+
+class AssociationRecordDB(Base):
+    """
+    [BATCH M] Persistent dominance record.
+
+    Menyimpan hasil dominance ranking dari AssociationEngine secara permanen.
+    Berbeda dari GraphEdgeDB (relationship antar node), tabel ini menyimpan
+    provenance ranking: sumber mana yang paling berkontribusi pada kelahiran
+    suatu fragment (PRIMARY vs SECONDARY).
+
+    Idempotency:
+        - Unique constraint pada (fragment_id, source_id, source_type)
+        - Save strategy: DELETE+INSERT per fragment_id (replace total dominance set)
+        - Caller bisa re-analyze fragment dan dominance akan ter-replace
+
+    Polymorphic source:
+        - source_id bisa merujuk ke topic_keys.id atau fragments.id
+        - source_type menentukan tabel mana yang dirujuk ("TOPIC_KEY" atau "FRAGMENT")
+        - Tidak ada FK constraint eksplisit (polymorphic), hanya convention
+
+    Index:
+        - idx_assoc_frag: query by fragment_id (untuk reconstruct dominance)
+        - idx_assoc_source: query by source (untuk "fragment mana yang dominant ke X")
+        - idx_assoc_role: filter PRIMARY/SECONDARY
+
+    Field evidence (JSON array):
+        - Contoh: ["primary", "composite", "association"]
+        - Disimpan sebagai JSON text (SQLite convention)
+    """
+    __tablename__ = "association_records"
+
+    # === PRIMARY KEY ===
+    id = Column(String, primary_key=True)  # association_id (UUID)
+
+    # === FOREIGN REFERENCES ===
+    fragment_id = Column(String, nullable=False)  # FK to fragments.id (no constraint)
+    source_id = Column(String, nullable=False)    # FK to topic_keys.id OR fragments.id
+    source_type = Column(String, nullable=False)  # "TOPIC_KEY" or "FRAGMENT"
+
+    # === SCORES ===
+    contribution_score = Column(Float, nullable=False)  # normalized (0..1)
+    raw_score = Column(Float, nullable=False)           # pre-normalization (0..1)
+
+    # === RANKING ===
+    role = Column(String, nullable=False)               # "PRIMARY" or "SECONDARY"
+    margin_over_runner_up = Column(Float, default=0.0)
+
+    # === OBSERVABILITY ===
+    evidence = Column(JSON, default=list)  # list[str]
+    label = Column(String, default="")
+
+    # === METADATA ===
+    created_at = Column(DateTime, nullable=False)
+    analysis_version = Column(String, default="1.0")
+
+    __table_args__ = (
+        # Unique constraint untuk idempotency (replace total per fragment+source pair)
+        UniqueConstraint(
+            'fragment_id', 'source_id', 'source_type',
+            name='uq_assoc_identity'
+        ),
+        # Index untuk query patterns
+        Index('idx_assoc_frag', 'fragment_id'),
+        Index('idx_assoc_source', 'source_id', 'source_type'),
+        Index('idx_assoc_role', 'role'),
+    )
+
+
+# ==========================================
 # 2. REPOSITORY & TRANSACTION MANAGER
 # ==========================================
 class MemoryStorage:
@@ -297,6 +398,11 @@ class MemoryStorage:
 
         [BATCH F Part 2] Menambahkan migration untuk graph_edges node_type
         dan index association baru.
+
+        Catatan Batch M:
+            Tabel association_records adalah TABEL BARU, bukan kolom tambahan.
+            Base.metadata.create_all() otomatis membuatnya di DB existing
+            (karena belum ada), jadi tidak perlu ALTER TABLE manual.
         """
         expected_columns: Dict[str, Dict[str, str]] = {
             "fragments": {
@@ -503,6 +609,51 @@ class MemoryStorage:
             created_at=e.created_at,
             source_node_type=source_type,
             target_node_type=target_type,
+        )
+
+    def _to_association_record_model(
+        self, r: "AssociationRecordDB"
+    ) -> models.AssociationRecord:
+        """
+        [BATCH M] Mapper tunggal AssociationRecord DB row → Pydantic.
+
+        Deserialize:
+            - source_type: string → GraphNodeType enum (defensive, fallback None)
+            - role: string → AssociationRole enum (defensive, fallback SECONDARY)
+            - evidence: JSON array → list[str] (defensive, fallback [])
+        """
+        # Source type deserialization
+        source_type: models.GraphNodeType = models.GraphNodeType.FRAGMENT
+        if r.source_type:
+            try:
+                source_type = models.GraphNodeType(r.source_type)
+            except ValueError:
+                source_type = models.GraphNodeType.FRAGMENT
+
+        # Role deserialized
+        role: models.AssociationRole = models.AssociationRole.SECONDARY
+        if r.role:
+            try:
+                role = models.AssociationRole(r.role)
+            except ValueError:
+                role = models.AssociationRole.SECONDARY
+
+        # Evidence deserialized (JSON array → list)
+        evidence = r.evidence if isinstance(r.evidence, list) else []
+
+        return models.AssociationRecord(
+            association_id=r.id,
+            fragment_id=r.fragment_id,
+            source_id=r.source_id,
+            source_type=source_type,
+            contribution_score=r.contribution_score or 0.0,
+            raw_score=r.raw_score or 0.0,
+            role=role,
+            evidence=evidence,
+            label=r.label or "",
+            margin_over_runner_up=r.margin_over_runner_up or 0.0,
+            created_at=r.created_at,
+            analysis_version=r.analysis_version or "1.0",
         )
 
     # ==========================================
@@ -1501,6 +1652,161 @@ class MemoryStorage:
                 TopicKeyDB.id != primary_topic_key_id,
             ).limit(limit).all()
             return [self._to_topic_model(r) for r in rows]
+
+    # ==========================================
+    # [BATCH M] ASSOCIATION RECORDS CRUD
+    # ==========================================
+
+    def save_association_records(
+        self,
+        session: Session,
+        records: List[models.AssociationRecord],
+    ) -> int:
+        """
+        [BATCH M] Simpan batch AssociationRecords ke DB.
+
+        IDEMPOTENCY STRATEGY:
+            1. Collect semua fragment_id unik dari records.
+            2. DELETE existing records untuk fragment_id tersebut.
+            3. INSERT records baru.
+
+        Rationale:
+            Dominance adalah "snapshot" hasil analisis saat ini. Jika fragment
+            di-analyze ulang (misalnya recompute dominance dengan algorithm
+            versi baru), seluruh set records harus di-replace, bukan di-merge.
+
+        Returns:
+            Jumlah record yang berhasil disimpan.
+
+        Notes:
+            - Method ini TIDAK commit — caller harus manage transaction
+            - Jika records kosong, langsung return 0 (no-op)
+            - Serialize enum ke string value (GraphNodeType.value, AssociationRole.value)
+            - evidence disimpan sebagai JSON array
+        """
+        if not records:
+            return 0
+
+        # Step 1: Collect unique fragment_ids
+        fragment_ids = list({r.fragment_id for r in records})
+
+        # Step 2: DELETE existing records untuk fragment_ids tersebut
+        # (Idempotency: replace total dominance set per fragment)
+        for fid in fragment_ids:
+            session.query(AssociationRecordDB).filter_by(fragment_id=fid).delete()
+
+        # Step 3: INSERT records baru
+        count = 0
+        for record in records:
+            # Serialize enums
+            source_type_str = (
+                record.source_type.value
+                if record.source_type is not None
+                else models.GraphNodeType.FRAGMENT.value
+            )
+            role_str = (
+                record.role.value
+                if record.role is not None
+                else models.AssociationRole.SECONDARY.value
+            )
+
+            # Evidence: pastikan list (JSON serializable)
+            evidence_list = list(record.evidence) if record.evidence else []
+
+            db_obj = AssociationRecordDB(
+                id=record.association_id,
+                fragment_id=record.fragment_id,
+                source_id=record.source_id,
+                source_type=source_type_str,
+                contribution_score=record.contribution_score,
+                raw_score=record.raw_score,
+                role=role_str,
+                evidence=evidence_list,
+                label=record.label or "",
+                margin_over_runner_up=record.margin_over_runner_up or 0.0,
+                created_at=record.created_at,
+                analysis_version=record.analysis_version or "1.0",
+            )
+            session.add(db_obj)
+            count += 1
+
+        return count
+
+    def get_association_records_for_fragment(
+        self,
+        fragment_id: str,
+    ) -> List[models.AssociationRecord]:
+        """
+        [BATCH M] Ambil semua AssociationRecords untuk satu fragment.
+
+        Returns: list AssociationRecord terurut by contribution_score desc.
+                 Bisa kosong jika fragment belum punya dominance records.
+        """
+        with self.SessionLocal() as session:
+            rows = session.query(AssociationRecordDB).filter_by(
+                fragment_id=fragment_id
+            ).order_by(AssociationRecordDB.contribution_score.desc()).all()
+            return [self._to_association_record_model(r) for r in rows]
+
+    def get_dominant_sources_for_fragment(
+        self,
+        fragment_id: str,
+    ) -> List[models.AssociationRecord]:
+        """
+        [BATCH M] Alias untuk get_association_records_for_fragment.
+
+        Nama ini lebih eksplisit tentang intent: reconstruct dominance
+        ranking dari persistence layer.
+
+        Returns: list AssociationRecord dengan PRIMARY dan SECONDARY sources.
+        """
+        return self.get_association_records_for_fragment(fragment_id)
+
+    def get_associations_for_topic(
+        self,
+        topic_key_id: str,
+    ) -> List[models.AssociationRecord]:
+        """
+        [BATCH M] Ambil semua AssociationRecords di mana TopicKey tertentu
+        berperan sebagai sumber (source_id).
+
+        Use case:
+            - "Fragment mana saja yang menjadikan TopicKey X sebagai PRIMARY?"
+            - "Berapa banyak fragment yang berasosiasi dengan TopicKey X?"
+
+        Returns: list AssociationRecord terurut by contribution_score desc.
+        """
+        with self.SessionLocal() as session:
+            rows = session.query(AssociationRecordDB).filter(
+                AssociationRecordDB.source_id == topic_key_id,
+                AssociationRecordDB.source_type == models.GraphNodeType.TOPIC_KEY.value,
+            ).order_by(AssociationRecordDB.contribution_score.desc()).all()
+            return [self._to_association_record_model(r) for r in rows]
+
+    def get_associations_for_fragment(
+        self,
+        fragment_id: str,
+    ) -> List[models.AssociationRecord]:
+        """
+        [BATCH M] Ambil semua AssociationRecords di mana fragment tertentu
+        berperan sebagai sumber (source_id).
+
+        Berbeda dari get_association_records_for_fragment (yang query
+        by fragment_id sebagai SUBJECT), method ini query by fragment_id
+        sebagai SOURCE.
+
+        Use case:
+            - "Sebagai sumber, fragment X berkontribusi ke fragment mana saja?"
+            - "Berapa banyak fragment lain yang menjadikan X sebagai PRIMARY?"
+
+        Returns: list AssociationRecord terurut by contribution_score desc.
+        """
+        with self.SessionLocal() as session:
+            rows = session.query(AssociationRecordDB).filter(
+                AssociationRecordDB.source_id == fragment_id,
+                AssociationRecordDB.source_type == models.GraphNodeType.FRAGMENT.value,
+            ).order_by(AssociationRecordDB.contribution_score.desc()).all()
+            return [self._to_association_record_model(r) for r in rows]
 
     # ==========================================
     # [MEKANISME 5] HIERARCHY TRAVERSAL API

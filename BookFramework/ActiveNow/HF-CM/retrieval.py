@@ -32,6 +32,25 @@ PRINSIP:
 - M1: Negation scope-aware + combined clarification evidence + candidate narrowing.
 - M2: Continuation intent detection (translasi state ada di engine).
 - M3/M5: Fragment-key & helper scoring untuk retrieval dan hierarchy placement.
+
+[BATCH J.3] SCOPED RETRIEVAL
+Parameter `scope_key_id` (optional) membatasi kandidat hanya pada satu TopicKey.
+Dipakai oleh memory_engine saat TopicRouter memutuskan ACTIVE_LOCAL_MATCH:
+retrieval difokuskan pada active topic + hierarchy lokalnya, tidak melakukan
+global search. Backward compat: default None = score semua keys (existing behavior).
+
+[BATCH P.3] RARITY CALCULATION FIX
+Menambahkan parameter `global_topic_key_count` untuk memisahkan:
+  - Global count: jumlah total TopicKey di sistem (untuk IDF rarity calculation)
+  - Scoped count: jumlah kandidat yang sedang dinilai (untuk observability)
+
+Issue sebelumnya: saat scoped retrieval aktif, `total_topic_keys = len(keys)`
+hanya menghitung 1 topic (yang di-scope), sehingga rarity calculation salah.
+Token yang seharusnya rare (muncul di 1/20 topics) dihitung sebagai common
+(muncul di 1/1 topic) → unique_score inflasi.
+
+Fix: caller (memory_engine) pass `len(all_keys)` sebagai `global_topic_key_count`.
+Jika None, fallback ke `len(keys)` (backward compat).
 """
 
 import re
@@ -919,6 +938,8 @@ class RetrievalEngine:
         cross_session_evidence: Optional[dict] = None, # [NEW] topic_id -> score
         fragment_graph_scores: Optional[Dict[str, float]] = None, # [REASONING PURITY] fragment_id -> graph score
         clarification: Optional[ClarificationAccumulation] = None, # [MEKANISME 1] accumulated evidence
+        scope_key_id: Optional[str] = None, # [BATCH J.3] Restrict candidates ke satu TopicKey
+        global_topic_key_count: Optional[int] = None, # [BATCH P.3] Global count untuk rarity (sebelum scope filter)
     ) -> RetrievalResult:
         """
         Alur Retrieval Lengkap:
@@ -942,6 +963,24 @@ class RetrievalEngine:
             - exclusion penalty diterapkan pada kandidat yang ditolak user
             - kandidat lemah DIELIMINASI dari shortlist (narrowing)
             Jika None → perilaku identik dengan versi sebelumnya.
+
+        [BATCH J.3] SCOPED RETRIEVAL:
+            Jika `scope_key_id` diberikan (bukan None), retrieval HANYA akan
+            menilai TopicKey dengan ID tersebut. Kandidat lain di-skip.
+            Dipakai oleh memory_engine saat TopicRouter memutuskan
+            ACTIVE_LOCAL_MATCH → retrieval difokuskan pada active topic.
+
+            Edge cases:
+                - scope_key_id tidak ditemukan di keys → return NO_MATCH
+                - scope_key_id = None (default) → existing behavior (score semua keys)
+
+        [BATCH P.3] RARITY CALCULATION:
+            `global_topic_key_count` adalah jumlah TOTAL TopicKey di sistem
+            SEBELUM scope filter diterapkan. Dipakai untuk IDF rarity calculation
+            agar scoped retrieval (1 topic) tetap menghitung rarity berdasarkan
+            global context (e.g., 20 topics).
+
+            Jika None, fallback ke `len(keys)` (backward compat).
         """
         
         # 1. Extract Signal
@@ -969,6 +1008,37 @@ class RetrievalEngine:
                 cancellation_intent=signal.cancellation_intent,
             )
 
+        # [BATCH P.3] Capture global count SEBELUM scope filter
+        # Ini untuk rarity calculation yang benar (IDF butuh global context)
+        if global_topic_key_count is None:
+            global_topic_key_count = len(keys)
+
+        # [BATCH J.3] SCOPED RETRIEVAL: filter keys berdasarkan scope_key_id
+        if scope_key_id is not None:
+            scoped_keys = [k for k in keys if k.key_id == scope_key_id]
+            if not scoped_keys:
+                logger.warning(
+                    f"SCOPED RETRIEVAL: scope_key_id={scope_key_id} tidak ditemukan "
+                    f"di keys list ({len(keys)} keys). Fallback ke NO_MATCH."
+                )
+                return RetrievalResult(
+                    decision_type=DecisionType.NO_MATCH,
+                    analysis_notes=(
+                        f"Scope key {scope_key_id} tidak ditemukan. "
+                        "Routing local match gagal."
+                    ),
+                    signal_profile=signal,
+                    turn_continuity_score=continuity_score if active_topic_id else 0.0,
+                    continuation_intent=signal.continuation_intent,
+                    cancellation_intent=signal.cancellation_intent,
+                )
+            logger.debug(
+                f"SCOPED RETRIEVAL: dibatasi ke scope_key_id={scope_key_id} "
+                f"({len(scoped_keys)}/{len(keys)} keys, "
+                f"global_count={global_topic_key_count})"
+            )
+            keys = scoped_keys
+
         # 2. Score Candidates
         candidates = []
         key_map = {k.key_id: k for k in keys} # [NEW] Untuk deskripsi klarifikasi
@@ -976,8 +1046,9 @@ class RetrievalEngine:
         if cross_session_evidence is None:
             cross_session_evidence = {}
 
-        # [ASSOCIATIVE EVIDENCE LOCKING] Total Topic Key untuk rarity global.
-        total_topic_keys = len(keys)
+        # [BATCH P.3] Pakai global_topic_key_count untuk rarity calculation
+        # (bukan len(keys) yang sudah di-filter oleh scope)
+        total_topic_keys = global_topic_key_count
 
         for key in keys:
             is_active = (key.key_id == active_topic_id)
@@ -1058,13 +1129,18 @@ class RetrievalEngine:
         notes = f"Top: {top_candidate.title} ({top_candidate.final_score:.2f})"
         clarification_message = ""
 
+        # [BATCH J.3] SCOPED RETRIEVAL: skip ambiguity check jika scope aktif.
+        # Saat retrieval di-scope ke satu TopicKey (local match), hanya 1 kandidat
+        # yang dinilai, sehingga margin check tidak relevan. Decision tetap CLEAR.
+        is_scoped = scope_key_id is not None
+
         # [FIX] Penegakan MIN_TOPIC_ACTIVATION_SCORE (Mencegah AMBIGUOUS pada skor yang terlalu lemah)
         if top_candidate.final_score < CONFIG.decision.MIN_TOPIC_ACTIVATION_SCORE:
             decision_type = DecisionType.NO_MATCH
             selected_key_id = None
             notes = "Skor kandidat tertinggi terlalu lemah (di bawah MIN_TOPIC_ACTIVATION_SCORE)."
             clarification_message = ""
-        elif second_candidate:
+        elif second_candidate and not is_scoped:
             margin = top_candidate.final_score - second_candidate.final_score
             if margin < CONFIG.decision.AMBIGUITY_MARGIN:
                 decision_type = DecisionType.AMBIGUOUS

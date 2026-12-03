@@ -1,21 +1,26 @@
 """
 tests/test_topic_router.py
 
-[ASSOCIATION EXPANSION - Batch I.2] VALIDATION SUITE — 9 KONDISI
+[ASSOCIATION EXPANSION - Batch I.2 + J.4] VALIDATION SUITE — 12 KONDISI
 
-Menguji TopicRouter (Batch D) yang menentukan apakah input baru
+Menguji TopicRouter (Batch D + J.1) yang menentukan apakah input baru
 melanjutkan TopicKey aktif (LOCAL MATCH) atau mencari topik baru (GLOBAL).
 
-Prinsip kunci:
+Prinsip kunci (Batch J.1 - threshold absolut):
     LOCAL-FIRST ROUTING:
         session active state exists?
             ├── tidak → GLOBAL ROUTING
             └── ya → LOCAL TOPIC EVALUATION
                         score >= ACTIVE_TOPIC_MATCH_THRESHOLD (0.45)?
                             ├── ya → ACTIVE_LOCAL_MATCH
-                            └── tidak → margin >= LOCAL_VS_GLOBAL_MARGIN (0.03)?
-                                            ├── ya → ACTIVE_LOCAL_MATCH
-                                            └── tidak → GLOBAL SEARCH
+                            └── tidak → GLOBAL SEARCH
+
+    MARGIN CHECK DIHAPUS di Batch J.1 untuk konsistensi antara
+    route_pre_retrieval() dan route(). Threshold absolut 0.45 adalah
+    satu-satunya gate untuk local match.
+
+    CANCELLATION IS FINAL: decision NEW_TOPIC dari cancellation intent
+    tidak boleh di-override oleh retrieval result.
 
 Semua test adalah UNIT TEST (tidak menyentuh storage / engine).
 Membangun TopicRouter + mock objects (RetrievalResult, TopicKey, dll)
@@ -23,7 +28,12 @@ langsung untuk mengisolasi routing logic.
 
 Konfigurasi yang dipakai (dari config.py Batch A2):
     ACTIVE_TOPIC_MATCH_THRESHOLD = 0.45
-    LOCAL_VS_GLOBAL_MARGIN = 0.03
+    LOCAL_VS_GLOBAL_MARGIN = 0.03 (tidak lagi dipakai di routing decision)
+
+[BATCH J.4] Perubahan:
+    - test_route_active_local_match_via_margin → RENAME + UPDATE
+      (mekanisme sebenarnya: single-token perfect overlap → threshold match)
+    - 3 test baru untuk route_pre_retrieval() method (Batch J.1)
 """
 
 import sys
@@ -182,7 +192,11 @@ def test_route_active_local_match_via_threshold(router: TopicRouter, tz):
     
     Input: "modal bisnis kopi usaha" (4 token bermakna)
     Active Topic: token_profile = {modal, bisnis, kopi, usaha, rencana} (5 token)
-    Overlap: 4/5 = 0.80 ≥ 0.45 → LOCAL MATCH
+    
+    Scoring mechanism (dari _compute_local_score):
+        base_score = |intersection| / max(|user_set|, 1)
+                   = 4 / 4 = 1.0
+    1.0 ≥ 0.45 → LOCAL MATCH
     """
     session_id = "test_session"
     envelope = _make_envelope("modal bisnis kopi usaha", tz, session_id)
@@ -211,17 +225,29 @@ def test_route_active_local_match_via_threshold(router: TopicRouter, tz):
     assert result.active_topic_score >= CONFIG.association.ACTIVE_TOPIC_MATCH_THRESHOLD
 
 
-def test_route_active_local_match_via_margin(router: TopicRouter, tz):
+def test_route_active_local_match_single_token_perfect(router: TopicRouter, tz):
     """
-    [UNIT] Active topic score < threshold TAPI margin vs global best OK.
-    
+    [UNIT - Batch J.4 RENAME] Single-token input yang PERFECT MATCH dengan
+    active topic → ACTIVE_LOCAL_MATCH via threshold absolut.
+
+    Sebelumnya bernama test_route_active_local_match_via_margin (Batch I.2),
+    dengan prediksi mekanisme margin check. Ternyata margin check DIHAPUS
+    di Batch J.1, dan test tetap PASS karena mekanisme sebenarnya adalah
+    threshold absolut.
+
     Input: "kopi" (1 token)
-    Active Topic: {kopi, bisnis, modal} → overlap 1/3 = 0.33 < 0.45
-    Global best: 0.25
-    Margin: 0.33 - 0.25 = 0.08 >= 0.03 → LOCAL MATCH via margin
+    Active Topic: {kopi, bisnis, modal} (3 tokens)
     
-    Ini path sekunder: local score tidak absolut cukup tinggi,
-    tapi lebih baik dari kandidat global mana pun.
+    Scoring mechanism:
+        base_score = |intersection| / max(|user_set|, 1)
+                   = 1 / 1 = 1.0
+        (Note: denominator adalah len(user_set)=1, bukan len(topic_tokens)=3)
+
+    1.0 ≥ 0.45 → LOCAL MATCH via threshold absolut.
+
+    Ini membuktikan bahwa single-token input yang PERFECT match dengan
+    topic vocabulary (e.g. user sebut nama topik tepat) tetap terdeteksi
+    sebagai local match, meskipun topiknya punya vocabulary besar.
     """
     session_id = "test_session"
     envelope = _make_envelope("kopi", tz, session_id)
@@ -233,11 +259,13 @@ def test_route_active_local_match_via_margin(router: TopicRouter, tz):
     )
     session_state = _make_session_state(session_id, "key_bisnis")
     
-    # Global best score = 0.25 (lebih rendah dari local 0.33)
+    # Retrieval CLEAR dengan selected_key_id berbeda (global candidate).
+    # Di Batch J.1+ dengan threshold absolut, retrieval ini TIDAK dipakai
+    # karena local score = 1.0 sudah menang duluan.
     retrieval = _make_retrieval(
         decision_type=DecisionType.CLEAR,
         selected_key_id="key_kedai",
-        candidates=[_make_candidate("key_kedai", "Kedai Kopi", 0.25)],
+        candidates=[_make_candidate("key_kedai", "Kedai Kopi", 0.95)],
     )
     
     result = router.route(
@@ -251,8 +279,8 @@ def test_route_active_local_match_via_margin(router: TopicRouter, tz):
     assert result.selected_topic_key_id == "key_bisnis"
     assert result.local_attempted is True
     assert result.local_matched is True
-    # Margin check: active score harus > global best
-    assert result.active_topic_score >= 0.25
+    # Score harus 1.0 (single token, perfect match)
+    assert result.active_topic_score >= 0.99
 
 
 # ==========================================
@@ -263,17 +291,10 @@ def test_route_global_beats_local(router: TopicRouter, tz):
     """
     [UNIT] Global score jauh lebih tinggi → GLOBAL_MATCH (bukan local).
     
-    Input: "bisnis travel wisata umroh"
-    Active Topic (kopi): {kopi, bisnis} → overlap 1/2 = 0.50
-    Global best (travel): score 0.95
-    
-    Wait - active score 0.50 >= 0.45, jadi threshold terpenuhi dulu.
-    
-    Buat skenario lebih jelas:
     Input: "travel wisata umroh paket"
     Active Topic (kopi): {kopi, modal, bisnis} → overlap 0/3 = 0.00 < 0.45
     Global best (travel): score 0.95
-    Margin: 0.00 - 0.95 = -0.95 < 0.03 → GLOBAL wins
+    Active score 0.00 < 0.45 → threshold TIDAK terpenuhi → GLOBAL wins
     """
     session_id = "test_session"
     envelope = _make_envelope("travel wisata umroh paket", tz, session_id)
@@ -394,6 +415,9 @@ def test_route_cancellation_shortcircuit(router: TopicRouter, tz):
     User bilang "ganti topik, bahas C++ saja" → langsung NEW_TOPIC
     tanpa cek active state. Ini short-circuit penting agar cancellation
     tidak dipaksa menjadi continuation.
+    
+    [Batch J.1 FIX] Cancellation decision bersifat FINAL — tidak boleh
+    di-override oleh retrieval result (CLEAR dengan selected_key_id).
     """
     session_id = "test_session"
     envelope = _make_envelope("ganti topik, bahas C++ saja", tz, session_id)
@@ -482,6 +506,126 @@ def test_route_fields_populated(router: TopicRouter, tz):
     
     # Local harus dicoba karena ada active state
     assert result.local_attempted is True
+
+
+# ==========================================
+# TESTS: PRE-RETRIEVAL ROUTING (Batch J.1 + J.4)
+# ==========================================
+
+def test_pre_retrieval_local_match_scopes(router: TopicRouter, tz):
+    """
+    [UNIT - Batch J.4] route_pre_retrieval() dengan strong local match
+    → ACTIVE_LOCAL_MATCH dengan global_search_performed=False.
+
+    Contract (Batch J.1):
+        - Caller (memory_engine) HARUS restrict retrieval ke active topic
+          saat local_matched=True dan global_search_performed=False.
+        - Jangan jalankan global search setelahnya.
+    """
+    session_id = "test_session"
+    envelope = _make_envelope("modal bisnis kopi usaha", tz, session_id)
+
+    active_key = _make_topic_key(
+        key_id="key_bisnis",
+        title="Bisnis Kopi",
+        tokens={"modal": 5, "bisnis": 5, "kopi": 5, "usaha": 5},
+    )
+    session_state = _make_session_state(session_id, "key_bisnis")
+
+    # Tidak perlu signal_profile — router extract dari envelope
+    result = router.route_pre_retrieval(
+        envelope=envelope,
+        session_state=session_state,
+        active_topic_key=active_key,
+        signal_profile=None,
+    )
+
+    assert result.route_type == TopicRouteType.ACTIVE_LOCAL_MATCH
+    assert result.selected_topic_key_id == "key_bisnis"
+    assert result.local_attempted is True
+    assert result.local_matched is True
+    # [KEY ASSERTION] Global search TIDAK BOLEH dilakukan setelah local match
+    assert result.global_search_performed is False
+    # active_topic_score ≥ threshold
+    assert result.active_topic_score >= CONFIG.association.ACTIVE_TOPIC_MATCH_THRESHOLD
+
+
+def test_pre_retrieval_cancellation_forces_new(router: TopicRouter, tz):
+    """
+    [UNIT - Batch J.4] route_pre_retrieval() dengan cancellation intent
+    → NEW_TOPIC, local_attempted=False, global_search_performed=True.
+
+    Contract (Batch J.1):
+        - Caller harus force NEW_TOPIC path, abaikan active state.
+        - Cancellation decision bersifat FINAL.
+    """
+    session_id = "test_session"
+    envelope = _make_envelope("ganti topik, bahas C++ saja", tz, session_id)
+
+    active_key = _make_topic_key(
+        key_id="key_kopi",
+        title="Bisnis Kopi",
+        tokens={"kopi": 5, "modal": 5},
+    )
+    session_state = _make_session_state(session_id, "key_kopi")
+
+    # Signal dengan cancellation_intent=True
+    signal = SignalProfile(cancellation_intent=True)
+
+    result = router.route_pre_retrieval(
+        envelope=envelope,
+        session_state=session_state,
+        active_topic_key=active_key,
+        signal_profile=signal,
+    )
+
+    assert result.route_type == TopicRouteType.NEW_TOPIC
+    assert result.selected_topic_key_id is None
+    # [KEY ASSERTIONS]
+    assert result.local_attempted is False   # local tidak dijalankan
+    assert result.local_matched is False
+    assert result.global_search_performed is True
+    assert "cancellation" in result.reason.lower()
+
+
+def test_pre_retrieval_below_threshold_unresolved(router: TopicRouter, tz):
+    """
+    [UNIT - Batch J.4] route_pre_retrieval() dengan score < threshold
+    → UNRESOLVED, global_search_performed=True.
+
+    Input: "travel wisata umroh" (3 tokens, zero overlap dengan active topic)
+    Active: {kopi, modal, bisnis}
+    Score: 0/3 = 0.00 < 0.45 → UNRESOLVED
+
+    Contract (Batch J.1):
+        - Caller HARUS jalankan retrieval global.
+        - Threshold absolut (tidak ada margin check).
+    """
+    session_id = "test_session"
+    envelope = _make_envelope("travel wisata umroh", tz, session_id)
+
+    active_key = _make_topic_key(
+        key_id="key_kopi",
+        title="Bisnis Kopi",
+        tokens={"kopi": 5, "modal": 5, "bisnis": 5},
+    )
+    session_state = _make_session_state(session_id, "key_kopi")
+
+    result = router.route_pre_retrieval(
+        envelope=envelope,
+        session_state=session_state,
+        active_topic_key=active_key,
+        signal_profile=None,
+    )
+
+    assert result.route_type == TopicRouteType.UNRESOLVED
+    assert result.selected_topic_key_id is None
+    # [KEY ASSERTIONS]
+    assert result.local_attempted is True    # local dicoba
+    assert result.local_matched is False     # tapi gagal
+    assert result.global_search_performed is True  # → global search
+    # Score harus di bawah threshold
+    assert result.active_topic_score < CONFIG.association.ACTIVE_TOPIC_MATCH_THRESHOLD
 
 
 # ==========================================

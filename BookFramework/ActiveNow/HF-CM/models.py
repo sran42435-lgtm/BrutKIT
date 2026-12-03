@@ -46,6 +46,132 @@ MemoryGraphEdge kini memiliki field source_node_type & target_node_type
 atau Fragment. Ini penting untuk association edges lintas tipe node.
 Backward compat dijaga: field opsional, call-sites existing tidak perlu diubah.
 Storage migration (ALTER TABLE) dilakukan terpisah di storage.py Batch F Part 2.
+
+[BATCH N] ASSOCIATION CLUE TARGET BINDING
+AssociationClue kini memiliki field opsional untuk resolved target:
+    - resolved_target_id: ID target yang berhasil di-resolve dari hint
+    - resolved_target_type: GraphNodeType dari target
+
+Ini memungkinkan metadata hint (primary_topic_hint, related_topic_hints,
+related_fragment_hints) tidak sekadar menambah token ke clue pool,
+tetapi benar-benar terikat ke target spesifik yang tervalidasi.
+Backward compat: kedua field opsional, default None.
+
+[BATCH M] PERSISTENCE DOMINANCE
+AssociationRecord adalah model persistence untuk dominance ranking.
+Berbeda dari MemoryGraphEdge (yang menyimpan relationship) dan
+DominantAssociation (yang transient di RAM), AssociationRecord
+disimpan permanen di DB untuk memungkinkan:
+    - Rekonstruksi dominance tanpa recompute
+    - Audit trail provenance fragment
+    - Evolution tracking via analysis_version
+    - Re-run normalisasi dengan formula baru (via raw_score preserved)
+
+Satu fragment dapat memiliki N AssociationRecords (satu per dominant source).
+
+[BATCH O] NEGATION SCOPE PRESERVATION
+AssociationClue kini memiliki field opsional untuk negation scope metadata:
+    - negation_marker: marker yang memicu negasi ("bukan", "jangan", dll)
+    - scope_round: clarification round asal scope (None = direct input)
+    - scope_status: lifecycle status ("ACTIVE", "RESOLVED", "EXPIRED")
+
+Ini memungkinkan AssociationEngine membedakan:
+    - "Bukan topik C++" (topic exclusion, scope=clarification)
+    - "Programnya bukan menggunakan C++" (attribute negation)
+    - "Bukan tidak menggunakan C++" (double negation — jangan di-exclude)
+
+Scope lifecycle:
+    - ACTIVE: masih berlaku untuk context saat ini
+    - RESOLVED: sudah terjawab oleh input berikutnya
+    - EXPIRED: sudah kadaluwarsa (e.g. pindah sesi, TTL habis)
+
+Backward compat: semua field opsional, default values.
+
+[BATCH L.7] TRUE DOMINANCE CALIBRATION
+DominantAssociation mempertahankan kontrak kalibrasi lintas-formula:
+    - raw_score            : skor mentah dari formula asal (pre-calibration)
+    - contribution_score   : normalized score (setelah kalibrasi, dipakai ranking)
+    - evidence_families    : keluarga bukti yang mendukung (LEXICAL/CONTEXTUAL/RELATIONAL)
+    - evidence_sources     : channels yang mendeteksi (primary/parent/composite/association)
+    - evidence_confidence  : tingkat keyakinan terhadap bukti pendukung
+    - contribution_traces  : provenance per jalur (raw + calibrated + support)
+
+[L.7 AUDIT] Dua tambahan untuk memenuhi kontrak dokumentasi:
+
+1. evidence_confidence (BUKAN normalized_score)
+   Definisi eksplisit: rata-rata nilai support dari evidence yang lolos
+   threshold validasi. Mengukur KUALITAS BUKTI, bukan besaran kontribusi.
+
+   Perbedaan peran:
+       contribution_score  = seberapa besar kontribusi (setelah kalibrasi)
+       evidence_confidence = seberapa yakin kita terhadap bukti pendukung
+
+   Contoh: kandidat dengan 1 evidence kuat (support 0.90) memiliki
+   evidence_confidence = 0.90, tetapi contribution_score bisa lebih rendah
+   karena single-family penalty. Keduanya TIDAK boleh disamakan.
+
+2. contribution_traces (provenance per jalur)
+   Ketika satu sumber ditemukan melalui beberapa jalur (parent + composite
+   + association), setiap jalur menggunakan FORMULA BERBEDA. Deduplication
+   mengambil MAX, tetapi asal setiap kontribusi harus tetap dapat ditelusuri.
+
+   SourceContributionTrace menyimpan per jalur:
+       - source_channel   : nama jalur ("primary"/"parent"/"composite"/"association")
+       - raw_score        : skor mentah dari formula jalur tersebut
+       - calibrated_score : setelah source-specific calibration
+       - evidence_families: families yang didukung jalur ini
+       - evidence_support : nilai support per evidence name
+
+   evidence_support dipakai untuk independence check yang memeriksa BUKTI
+   AKTUAL per jalur, bukan sekadar jumlah jalur dan jumlah family.
+
+[L.7 AUDIT ITEM 6] COMPOSITE MASUK KONTRAK KALIBRASI YANG SAMA
+FragmentSourceContribution kini menyerahkan basis overlap secara eksplisit:
+    - base_overlap_score : max(token_ratio, helper_ratio) SEBELUM bonus & cap
+    - evidence_support   : nilai aktual per evidence yang lolos threshold
+
+Alasan perbaikan:
+    contribution_score = min(1.0, base_overlap + CROSS_TOPIC_CONTRIBUTION_BONUS)
+
+    Karena ada cap min(1.0, ...), downstream TIDAK DAPAT merekonstruksi
+    basis overlap dengan mengurangi bonus. Contoh kehilangan informasi:
+        overlap 0.95 + bonus 0.15 → capped 1.0
+        strip 0.15 → 0.85  (SALAH, overlap asli 0.95)
+
+    Dengan base_overlap_score, kalibrasi membaca basis langsung tanpa
+    menebak. contribution_score TETAP tidak berubah sehingga composite
+    detection threshold dan sorting tidak bergeser.
+
+[L.7 AUDIT KEDUA — ITEM 1] ASSOCIATION MENYERAHKAN SUPPORT AKTUAL
+AssociationTarget kini memiliki evidence_support: dict[str, float].
+
+Masalah yang diperbaiki:
+    Sebelumnya AssociationTarget hanya menyimpan evidence: list[str]
+    (nama tanpa nilai). Akibatnya dominance mengisi support dengan proxy:
+
+        support = {name: target.score for name in target.evidence}
+
+    Semua evidence mendapat angka yang SAMA, yaitu skor akhir association
+    yang sudah tercampur cross-topic bonus, clue adjustment, dan exclusion
+    penalty. Padahal nilai aktual bisa sangat berbeda:
+
+        target.score      = 0.80  (skor akhir)
+        token overlap     = 0.70
+        helper overlap    = 0.45
+        co-occurrence     = 0.90
+        clue adjustment   = +0.10
+
+    Proxy menghapus perbedaan itu, sehingga:
+      - independence check menerima data tidak akurat
+      - evidence_confidence dihitung dari angka yang bukan dukungan aktual
+      - trace association tidak setara kualitasnya dengan trace
+        primary / parent / composite
+
+Dengan evidence_support, jalur association menyerahkan nilai per-evidence
+yang sudah lolos threshold, setara dengan tiga jalur lainnya.
+
+Backward compat: field opsional, default {}. Existing code yang hanya
+baca evidence (nama) tetap bekerja.
 """
 from datetime import datetime
 from enum import Enum
@@ -195,6 +321,30 @@ class ClueType(str, Enum):
 class AssociationRole(str, Enum):
     PRIMARY = "PRIMARY"
     SECONDARY = "SECONDARY"
+
+
+# [N.2.4] Status hasil resolusi metadata hint.
+# Ini adalah TARGET RESOLUTION STATUS, bukan METADATA VALIDITY.
+# Metadata yang valid secara struktur belum tentu berhasil di-resolve.
+class HintResolutionStatus(str, Enum):
+    RESOLVED = "RESOLVED"       # Hint terikat ke satu target yang valid
+    UNRESOLVED = "UNRESOLVED"   # Hint tidak cocok ke target manapun
+    AMBIGUOUS = "AMBIGUOUS"     # Kandidat terlalu dekat, jangan pilih paksa
+
+
+# [N.2.4] Kategori hint sesuai sumbernya di ResponseMetadata.
+class HintCategory(str, Enum):
+    PRIMARY = "PRIMARY"                     # primary_topic_hint
+    RELATED_TOPIC = "RELATED_TOPIC"         # related_topic_hints
+    RELATED_FRAGMENT = "RELATED_FRAGMENT"   # related_fragment_hints
+
+
+# [N.2.4] Metode matching yang menghasilkan resolusi.
+class HintMatchMethod(str, Enum):
+    EXACT_ID = "EXACT_ID"           # Match persis ID target
+    EXACT_TITLE = "EXACT_TITLE"     # Match persis title / fragment_key
+    SEMANTIC = "SEMANTIC"           # Semantic scoring 4 evidence
+    NONE = "NONE"                   # Tidak ada match
 
 
 # ==========================================
@@ -693,6 +843,40 @@ class FragmentSourceContribution(BaseModel):
     Tidak cukup hanya token overlap. Harus ada:
         evidence threshold + distinct source evidence + contribution strength
     agar semua fragment bertema "kopi" tidak otomatis saling menjadi source.
+
+    [L.7 AUDIT ITEM 6] BASIS OVERLAP DISERAHKAN EKSPLISIT
+    Dua field tambahan agar composite masuk kontrak kalibrasi yang sama
+    dengan primary / parent / association:
+
+        base_overlap_score : max(token_ratio, helper_ratio) SEBELUM bonus & cap
+        evidence_support   : nilai aktual per evidence yang lolos threshold
+                             {"token": ..., "helper": ..., "graph": ...}
+
+    Kenapa base_overlap_score diperlukan:
+        contribution_score = min(1.0, base_overlap + CROSS_TOPIC_CONTRIBUTION_BONUS)
+
+        Adanya cap min(1.0, ...) membuat downstream TIDAK BISA
+        merekonstruksi basis overlap dengan mengurangi bonus:
+            overlap 0.95 + bonus 0.15 → capped 1.0
+            strip 0.15 → 0.85  (SALAH, overlap asli 0.95)
+
+        Dengan basis yang diserahkan langsung, kalibrasi tidak menebak.
+
+    Kenapa evidence_support diperlukan:
+        Independence check harus memeriksa BUKTI AKTUAL per jalur, bukan
+        sekadar jumlah jalur dan jumlah family. Nilai per-evidence ini
+        memungkinkan perbandingan antar jalur (composite vs parent vs
+        association) untuk menentukan apakah bukti benar-benar independen.
+
+    Catatan token pool:
+        Composite menilai overlap terhadap resp_tokens (jawaban AI),
+        sedangkan primary/parent menilai terhadap signal_tokens (identitas
+        fragment). Perbedaan ini dicatat pada trace, tidak dihilangkan.
+
+    Backward compat:
+        contribution_score TIDAK berubah. Ia tetap dipakai untuk composite
+        detection threshold dan sorting, sehingga perilaku deteksi tidak
+        bergeser. Kedua field baru opsional dengan default.
     """
     fragment_id: str
     topic_key_id: str = ""
@@ -701,7 +885,19 @@ class FragmentSourceContribution(BaseModel):
     supporting_evidence_names: list[str] = Field(default_factory=list)
     # True jika sumber ini berasal dari TopicKey berbeda dari primary.
     is_cross_topic: bool = False
-
+    # [L.7 AUDIT ITEM 6] Basis overlap murni SEBELUM cross-topic bonus & cap.
+    # Diserahkan agar kalibrasi tidak perlu merekonstruksi dengan pengurangan.
+    base_overlap_score: float = 0.0
+    # [L.7 AUDIT ITEM 6] Nilai support aktual per evidence yang lolos threshold.
+    # Dipakai untuk independence check dan evidence_confidence.
+    evidence_support: dict[str, float] = Field(default_factory=dict)
+    # [L.7 AUDIT KETIGA ITEM 1] Identitas KONKRET bukti per evidence name.
+    # evidence_support menyimpan nama + angka; field ini menyimpan ISI bukti.
+    # Contoh: {"token": ["modal", "usaha"], "helper": ["perencanaan"]}
+    # Basis composite adalah resp_tokens, jadi term di sini berasal dari
+    # irisan resp_tokens dengan token/helper fragment. Sorted untuk
+    # perbandingan deterministik antar jalur.
+    evidence_terms: dict[str, list[str]] = Field(default_factory=dict)
 
 class CompositeSourceAnalysis(BaseModel):
     """
@@ -1103,11 +1299,60 @@ class MetadataValidationResult(BaseModel):
     metadata: Optional[ResponseMetadata] = None
     is_valid: bool = False
     fragment_identity_valid: bool = False
+    # [N.2.4] Validasi format primary_topic_hint secara terpisah,
+    # konsisten dengan topic_hints_valid dan fragment_hints_valid.
+    primary_hint_valid: bool = False
     topic_hints_valid: bool = False
     fragment_hints_valid: bool = False
     rejection_reasons: list[str] = Field(default_factory=list)
     # Confidence setelah validasi (bisa lebih rendah dari confidence awal).
     validated_confidence: float = 0.0
+
+
+# ==========================================
+# [N.2.4] METADATA HINT RESOLUTION RESULT
+# ==========================================
+# Struktur hasil resolusi SATU hint. Menampung apa yang sebelumnya
+# dikembalikan sebagai tuple oleh _resolve_hint_semantic:
+#     (resolved_id, status, confidence, match_method)
+#
+# PEMISAHAN KONSEP (dokumentasi N.2.4):
+#     METADATA VALIDITY (MetadataValidationResult)
+#         = apakah struktur metadata valid (format, confidence, field)
+#     TARGET RESOLUTION CONFIDENCE (MetadataHintResolution)
+#         = apakah hint menunjuk ke target yang benar
+#
+# Metadata yang valid secara struktur BELUM TENTU menunjuk ke target
+# yang benar. Keduanya tidak boleh dicampurkan.
+class MetadataHintResolution(BaseModel):
+    """
+    [N.2.4] Hasil resolusi satu metadata hint ke target.
+
+    Field:
+        original_hint        : teks hint asli
+        hint_category        : PRIMARY / RELATED_TOPIC / RELATED_FRAGMENT
+        resolved_target_id   : ID target hasil resolusi (None jika tidak)
+        resolved_target_type : GraphNodeType target (None jika tidak)
+        match_confidence     : confidence matching (0.0 - 1.0)
+        match_method         : EXACT_ID / EXACT_TITLE / SEMANTIC / NONE
+        resolution_status    : RESOLVED / UNRESOLVED / AMBIGUOUS
+
+    Aturan penting (dokumentasi N.2.4):
+        Hint UNRESOLVED / AMBIGUOUS tidak boleh:
+            - Membuat TopicKey baru
+            - Membuat Fragment baru
+            - Memberi bonus berdasarkan partial token overlap
+            - Mengubah structural ownership
+        Hint hanya boleh memperkuat target yang sudah ditemukan dan
+        tervalidasi.
+    """
+    original_hint: str
+    hint_category: HintCategory = HintCategory.PRIMARY
+    resolved_target_id: Optional[str] = None
+    resolved_target_type: Optional[GraphNodeType] = None
+    match_confidence: float = 0.0
+    match_method: HintMatchMethod = HintMatchMethod.NONE
+    resolution_status: HintResolutionStatus = HintResolutionStatus.UNRESOLVED
 
 
 class TopicRouteResult(BaseModel):
@@ -1164,12 +1409,58 @@ class AssociationClue(BaseModel):
         EXCLUSION → menolak asosiasi hard ("bukan cpp" dari negation scope)
 
     Source bisa:
-        "metadata"  : dari ResponseMetadata LLM
-        "signal"    : dari SignalProfile user input
-        "response"  : dari AI response text
-        "composite" : dari CompositeSourceAnalysis
+        "metadata"           : dari ResponseMetadata LLM
+        "signal"             : dari SignalProfile user input
+        "response"           : dari AI response text
+        "composite"          : dari CompositeSourceAnalysis
+        "metadata_hint:topic"    : dari resolved related_topic_hints (Batch K.1)
+        "metadata_hint:fragment" : dari resolved related_fragment_hints (Batch K.1)
+        "metadata_hint:primary"  : dari resolved primary_topic_hint (Batch N)
+        "user_prompt"        : dari current envelope (Batch K.7)
+        "user_clarification" : dari accumulated clarification (Batch K.3)
+        "user_negation"      : dari negation scope (Batch K.3)
 
     Strength menentukan seberapa kuat clue ini mempengaruhi skor asosiasi.
+
+    [BATCH N] TARGET BINDING
+    Ditambahkan field opsional untuk resolved target:
+        resolved_target_id   : ID target yang berhasil di-resolve dari hint
+        resolved_target_type : GraphNodeType dari target
+
+    Jika kedua field ini terisi, clue BUKAN sekadar token yang bisa match
+    kandidat mana saja, melainkan benar-benar menunjuk ke target spesifik
+    yang sudah tervalidasi. Ini mencegah "token overlap" yang salah arah
+    (misalnya hint "Modal Bisnis Kopi" match ke fragment "Modal Awal"
+    padahal target sebenarnya adalah fragment spesifik lainnya).
+
+    Backward compat: kedua field opsional, default None. Call-sites
+    existing yang tidak set field ini tetap jalan (clue berfungsi sebagai
+    token-based boost saja).
+
+    [BATCH O] NEGATION SCOPE PRESERVATION
+    Ditambahkan 3 field opsional untuk negation scope metadata:
+        negation_marker : marker yang memicu negasi ("bukan", "jangan",
+                          "kecuali", "tanpa"). None untuk non-negation clues.
+        scope_round   : clarification round asal scope. None = direct input
+                        (bukan dari clarification loop).
+        scope_status  : lifecycle status — "ACTIVE", "RESOLVED", "EXPIRED".
+                        Default "ACTIVE" (backward compat dengan clues existing).
+
+    Scope lifecycle:
+        ACTIVE   → masih berlaku, harus di-apply ke association
+        RESOLVED → sudah terjawab oleh input berikutnya (bisa di-skip
+                   atau dipakai dengan strength rendah)
+        EXPIRED  → sudah kadaluwarsa (TTL habis, sesi baru, dll) — skip total
+
+    Manfaat:
+        - AssociationEngine bisa skip clues dengan status RESOLVED/EXPIRED
+        - Observability: kita tahu dari round mana negation berasal
+        - Future enhancement: double-negation detection bisa pakai
+          negation_marker + position untuk analisis yang lebih canggih
+
+    Backward compat: semua field opsional, default values tidak mengubah
+    behavior clue yang sudah ada (tanpa scope metadata = backward compat
+    sama seperti sebelum Batch O).
     """
     clue_type: ClueType = ClueType.POSITIVE
     tokens: list[str] = Field(default_factory=list)
@@ -1177,6 +1468,15 @@ class AssociationClue(BaseModel):
     strength: float = 0.0
     # Untuk EXCLUSION clue: target kandidat spesifik yang ditolak.
     rejected_target_ids: list[str] = Field(default_factory=list)
+    # [BATCH N] Resolved target (opsional). Jika terisi, clue bound ke target spesifik.
+    resolved_target_id: Optional[str] = None
+    resolved_target_type: Optional[GraphNodeType] = None
+    # [BATCH O] Negation scope metadata (opsional).
+    # Hanya diisi untuk EXCLUSION clues yang berasal dari negation scope.
+    # Untuk non-negation clues (POSITIVE/NEGATIVE), field ini tetap None.
+    negation_marker: Optional[str] = None
+    scope_round: Optional[int] = None
+    scope_status: str = "ACTIVE"
 
 
 class AssociationTarget(BaseModel):
@@ -1192,6 +1492,38 @@ class AssociationTarget(BaseModel):
     Dibedakan dari MemoryGraphEdge:
         AssociationTarget = hasil analisis (sebelum persist)
         MemoryGraphEdge   = record tersimpan di DB (setelah persist)
+
+    [L.7 AUDIT KEDUA — ITEM 1] SUPPORT AKTUAL PER EVIDENCE
+    Ditambahkan evidence_support: dict[str, float] agar jalur association
+    menyerahkan nilai aktual setiap evidence, bukan hanya nama.
+
+    Masalah yang diperbaiki:
+        Tanpa field ini, dominance mengisi support dengan proxy:
+            support = {name: target.score for name in target.evidence}
+
+        Semua evidence mendapat angka yang SAMA — yaitu skor akhir yang
+        sudah tercampur cross-topic bonus, clue adjustment, dan exclusion
+        penalty. Nilai aktual bisa sangat berbeda:
+
+            target.score    = 0.80  (skor akhir)
+            token overlap   = 0.70
+            helper overlap  = 0.45
+            co-occurrence   = 0.90
+            clue adjustment = +0.10
+
+        Proxy menghapus perbedaan itu, sehingga independence check dan
+        evidence_confidence menerima data yang bukan dukungan aktual.
+
+    Kontrak pengisian:
+        - Hanya evidence yang LOLOS threshold validasi yang dimasukkan
+        - Nilai adalah skor evidence itu sendiri, BUKAN target.score
+        - Contoh: {"token": 0.70, "helper": 0.45, "co_occurrence": 0.90}
+
+    Dengan ini trace association setara kualitasnya dengan trace
+    primary / parent / composite.
+
+    Backward compat: field opsional, default {}. Existing code yang hanya
+    baca evidence (nama) tetap bekerja.
     """
     target_id: str
     target_type: GraphNodeType = GraphNodeType.FRAGMENT
@@ -1201,7 +1533,106 @@ class AssociationTarget(BaseModel):
     is_cross_topic: bool = False
     # Optional: clue yang paling berkontribusi pada asosiasi ini.
     primary_clue: Optional[AssociationClue] = None
+    # [L.7 AUDIT KEDUA ITEM 1] Nilai support AKTUAL per evidence name.
+    # Hanya evidence yang lolos threshold. BUKAN pengulangan target.score.
+    # Dipakai untuk independence check dan evidence_confidence.
+    evidence_support: dict[str, float] = Field(default_factory=dict)
+    # [L.7 AUDIT KETIGA ITEM 1] Identitas KONKRET bukti per evidence name.
+    # Basis association adalah signal_tokens (identitas fragment baru),
+    # jadi term di sini berasal dari irisan signal_tokens dengan
+    # token/helper/identity target. Sorted untuk perbandingan deterministik.
+    # Contoh: {"token": ["bisnis", "kopi"], "helper": ["bisnis", "kopi"]}
+    evidence_terms: dict[str, list[str]] = Field(default_factory=dict)
 
+# ==========================================
+# [BATCH L.7 AUDIT] SOURCE CONTRIBUTION PROVENANCE
+# ==========================================
+#
+# Ketika satu sumber (TopicKey atau Fragment) ditemukan melalui beberapa
+# jalur berbeda, setiap jalur menggunakan FORMULA YANG BERBEDA:
+#
+#   primary     → max(token_ratio, helper_ratio) atas signal_tokens
+#   parent      → max(token_ratio, identity_ratio) atas signal_tokens
+#   composite   → max(token_ratio, helper_ratio) atas RESP_TOKENS + cross-topic bonus
+#   association → max(token, helper/identity, cooc) + cross-topic bonus + clue adjustment
+#
+# Deduplication mengambil MAX untuk mencegah double-counting, tetapi
+# informasi asal setiap kontribusi TIDAK BOLEH hilang. Model ini
+# menyimpan provenance per jalur agar:
+#
+#   1. Auditor dapat menelusuri jalur mana yang menghasilkan skor tertinggi
+#   2. Source-specific calibration dapat diterapkan per jalur (bukan setelah merge)
+#   3. Independence check dapat memeriksa BUKTI AKTUAL per jalur,
+#      bukan sekadar menghitung jumlah jalur dan jumlah family
+#
+# Contoh penggunaan:
+#   Fragment A ditemukan melalui 3 jalur:
+#       traces = [
+#           SourceContributionTrace(
+#               source_channel="parent",
+#               raw_score=0.68,
+#               calibrated_score=0.68,
+#               evidence_families=[LEXICAL, CONTEXTUAL],
+#               evidence_support={"token": 0.68, "identity": 0.60},
+#           ),
+#           SourceContributionTrace(
+#               source_channel="composite",
+#               raw_score=0.73,
+#               calibrated_score=0.63,   # basis overlap dari composite analyzer
+#               evidence_families=[LEXICAL, CONTEXTUAL],
+#               evidence_support={"token": 0.63, "helper": 0.55},
+#           ),
+#       ]
+#
+# Independence check membandingkan isi evidence_support antar jalur,
+# bukan hanya menghitung keunikan nama family.
+# ==========================================
+
+
+class SourceContributionTrace(BaseModel):
+    """
+    [BATCH L.7 AUDIT] Provenance satu jalur kontribusi ke sumber dominan.
+
+    Satu sumber dapat ditemukan melalui beberapa jalur (primary, parent,
+    composite, association). Setiap jalur punya formula berbeda, sehingga
+    raw score dan calibrated score harus disimpan TERPISAH per jalur.
+
+    Field:
+        source_channel   : nama jalur — "primary" / "parent" / "composite" / "association"
+        raw_score        : skor mentah dari formula jalur ini (pre-calibration)
+        calibrated_score : skor setelah source-specific calibration
+        evidence_families: families yang didukung jalur ini (setelah validasi threshold)
+        evidence_support : nilai support per evidence name (untuk independence check)
+
+    Kenapa evidence_support penting:
+        Independence check tidak boleh hanya menghitung jumlah jalur dan
+        jumlah family. Dua jalur yang sama-sama melaporkan LEXICAL + CONTEXTUAL
+        mungkin menggunakan token dan deskripsi yang SAMA → correlated.
+
+        Dengan evidence_support, engine dapat membandingkan nilai aktual:
+            parent    : {"token": 0.68, "identity": 0.60}
+            composite : {"token": 0.63, "helper": 0.55}
+        → kedua jalur mengukur overlap yang mirip → correlated evidence.
+
+        Sebaliknya, dua jalur dengan family sama tetapi nilai bukti berbeda
+        dapat dikenali sebagai independen.
+
+    Backward compat: model baru, tidak mengubah model existing.
+    """
+    source_channel: str  # "primary" / "parent" / "composite" / "association"
+    raw_score: float = 0.0
+    calibrated_score: float = 0.0
+    evidence_families: list[EvidenceFamily] = Field(default_factory=list)
+    # Nilai support per evidence name, e.g. {"token": 0.67, "helper": 0.55}
+    evidence_support: dict[str, float] = Field(default_factory=dict)
+    # [L.7 AUDIT KETIGA ITEM 1] Identitas KONKRET bukti per evidence name.
+    # Ini yang memungkinkan independence check membandingkan ISI bukti,
+    # bukan hanya nama kategori:
+    #   token=["modal"]     vs token=["penjualan"] → BERBEDA → independen
+    #   token=["modal"]     vs identity=["modal"]  → SAMA    → correlated
+    # Tanpa field ini, dua jalur dengan nama evidence sama selalu dianggap
+    # shared meskipun bukti konkretnya tidak beririsan.
+    evidence_terms: dict[str, list[str]] = Field(default_factory=dict)
 
 class DominantAssociation(BaseModel):
     """
@@ -1218,15 +1649,79 @@ class DominantAssociation(BaseModel):
     Ini berbeda dari parent_fragment_id:
         parent_fragment_id  = satu structural parent (hierarchy)
         DominantAssociation = banyak associative sources (ranking)
+
+    [BATCH L.7] TRUE CALIBRATION CONTRACT
+    Kontrak lengkap yang harus dipertahankan setiap kandidat dominance:
+
+        raw_score            : skor mentah dari formula asal (pre-calibration)
+        contribution_score   : normalized score (setelah kalibrasi, dipakai ranking)
+        evidence_families    : keluarga bukti yang mendukung (LEXICAL/CONTEXTUAL/RELATIONAL)
+        evidence_sources     : channels yang mendeteksi sumber ini
+        evidence_confidence  : tingkat keyakinan terhadap bukti pendukung
+        contribution_traces  : provenance per jalur (raw + calibrated + support)
+
+    [L.7 AUDIT] evidence_confidence — DEFINISI EKSPLISIT
+    evidence_confidence BUKAN normalized_score. Keduanya punya peran berbeda:
+
+        contribution_score  = seberapa BESAR kontribusi (setelah kalibrasi)
+        evidence_confidence = seberapa YAKIN kita terhadap bukti pendukung
+
+    Definisi: rata-rata nilai support dari evidence yang LOLOS threshold
+    validasi. Nilai ini diturunkan dari bukti aktual, bukan angka arbitrer.
+
+    Contoh perbedaan:
+        Kandidat dengan 1 evidence kuat (support 0.90):
+            evidence_confidence = 0.90  (bukti kuat)
+            contribution_score  = 0.81  (0.90 × 0.90 single-family penalty)
+
+        Kandidat dengan 2 evidence lemah (support 0.25, 0.22):
+            evidence_confidence = 0.235 (bukti lemah)
+            contribution_score  = 0.25  (0.25 × 1.00 baseline)
+
+    Confidence TIDAK dipengaruhi family diversity factor atau independence
+    bonus — itu hanya mempengaruhi contribution_score.
+
+    Akurasi confidence bergantung pada semua jalur mengirim support AKTUAL.
+    Karena itu AssociationTarget.evidence_support wajib diisi dengan nilai
+    per-evidence, bukan pengulangan skor akhir.
+
+    [L.7 AUDIT] contribution_traces — PROVENANCE PER JALUR
+    Deduplication mengambil MAX score, tetapi asal setiap kontribusi tetap
+    dapat ditelusuri melalui contribution_traces. Setiap trace menyimpan
+    raw_score, calibrated_score, evidence_families, dan evidence_support
+    dari jalur tersebut.
+
+    Ini memungkinkan:
+        - Audit: jalur mana yang menghasilkan skor tertinggi
+        - Independence check: bandingkan bukti aktual antar jalur
+        - Re-calibration: hitung ulang dengan formula baru tanpa kehilangan data
+
+    Backward compat:
+        - Semua field baru opsional dengan default
+        - Existing code yang hanya baca contribution_score tetap bekerja
+        - Raw score preservation memungkinkan re-normalization di masa depan
     """
     source_id: str
     source_type: GraphNodeType = GraphNodeType.FRAGMENT
-    contribution_score: float = 0.0
+    contribution_score: float = 0.0  # normalized score (setelah kalibrasi L.7)
     role: AssociationRole = AssociationRole.SECONDARY
     # Label untuk observability (fragment_key atau topic title).
     label: str = ""
     # Margin terhadap runner-up (jika role PRIMARY).
     margin_over_runner_up: float = 0.0
+    # [BATCH L.7] Raw score sebelum kalibrasi (untuk audit trail).
+    raw_score: float = 0.0
+    # [BATCH L.7] Evidence families yang mendukung (LEXICAL, CONTEXTUAL, RELATIONAL).
+    evidence_families: list[EvidenceFamily] = Field(default_factory=list)
+    # [BATCH L.7] Evidence sources / channels yang mendeteksi.
+    evidence_sources: list[str] = Field(default_factory=list)
+    # [L.7 AUDIT item 1] Tingkat keyakinan terhadap bukti pendukung.
+    # Definisi: rata-rata nilai support evidence yang lolos threshold validasi.
+    # BUKAN normalized_score — mengukur kualitas bukti, bukan besaran kontribusi.
+    evidence_confidence: float = 0.0
+    # [L.7 AUDIT item 5] Provenance per jalur sebelum deduplication.
+    # Setiap trace menyimpan raw + calibrated + families + support dari satu jalur.
+    contribution_traces: list[SourceContributionTrace] = Field(default_factory=list)
 
 
 class AssociationAnalysis(BaseModel):
@@ -1245,7 +1740,7 @@ class AssociationAnalysis(BaseModel):
 
     Field-field tambahan:
         positive_clues_used   : clue POSITIVE yang benar-benar terpakai
-        negative_clues_used   : clue NEGATIVE yang benar-benak terpakai
+        negative_clues_used   : clue NEGATIVE yang benar-benar terpakai
         exclusions_applied    : clue EXCLUSION yang diterapkan
         rejected_targets      : target yang ditolak karena exclusion
 
@@ -1266,6 +1761,147 @@ class AssociationAnalysis(BaseModel):
     reason: str = ""
 
 
+# ==========================================
+# [BATCH M] PERSISTENCE DOMINANCE
+# ==========================================
+#
+# Model baru untuk menyimpan hasil dominance ranking secara permanen.
+#
+# Perbedaan dengan model transient:
+#   - DominantAssociation: computed in-memory saat analyze(), tidak persist
+#   - AssociationRecord: written ke DB, dapat direkonstruksi tanpa recompute
+#
+# Perbedaan dengan MemoryGraphEdge:
+#   - MemoryGraphEdge: relationship antar node (edges of graph)
+#   - AssociationRecord: provenance ranking untuk satu fragment
+#     (metadata tentang fragment, bukan edge)
+#
+# Use cases:
+#   1. Rekonstruksi dominance setelah app restart (tanpa re-run AssociationEngine)
+#   2. Audit trail provenance fragment (siapa sumber PRIMARY/SECONDARY)
+#   3. Evolution tracking: bandingkan hasil dominance dari algorithm versions
+#   4. Re-normalization: raw_score tersimpan, bisa dinormalisasi ulang dengan
+#      formula baru tanpa kehilangan data asli
+#
+# Persistence strategy:
+#   - association_id (UUID): primary key, enable idempotent save
+#   - fragment_id (FK): link ke fragment yang dianalisis
+#   - source_id + source_type: polymorphic link ke TopicKey atau Fragment
+#   - contribution_score: normalized score (dipakai ranking)
+#   - raw_score: pre-normalization score (untuk audit)
+#   - role: PRIMARY atau SECONDARY
+#   - evidence: list of evidence sources (e.g. ["primary", "composite"])
+#   - created_at: waktu pencatatan
+#   - analysis_version: versi algoritma dominance (untuk evolution tracking)
+#
+# Idempotency:
+#   - Caller (memory_engine._persist_memory) generate UUID per record
+#   - Storage method harus cek existence sebelum insert
+#   - Atau gunakan INSERT OR REPLACE dengan unique constraint
+#     (fragment_id, source_id, source_type) — hanya 1 record per
+#     fragment+source pair, yang terbaru menang
+#
+# Migration path:
+#   - storage.py Batch M.2 akan CREATE TABLE association_records
+#   - Index pada (fragment_id), (source_id, source_type), (role)
+#   - Backward compat: tabel baru, tidak ganggu existing tables
+#
+# [L.7 AUDIT NOTE]
+#   evidence_confidence dan contribution_traces saat ini hanya tersedia di
+#   DominantAssociation (transient). Persistence field tersebut adalah bagian
+#   dari Batch M.5 (persistence audit integrity) sesuai roadmap dokumentasi,
+#   karena membutuhkan perubahan storage.py (kolom DB baru).
+# ==========================================
+
+
+class AssociationRecord(BaseModel):
+    """
+    [BATCH M] Persistent dominance record.
+
+    Satu record = satu sumber dominan (PRIMARY atau SECONDARY) untuk
+    satu fragment. Satu fragment bisa memiliki banyak AssociationRecords
+    (satu per dominant source).
+
+    Field wajib (no default):
+        - association_id: UUID unique per record
+        - fragment_id: FK ke fragment yang dianalisis
+        - source_id: ID sumber kontribusi (TopicKey atau Fragment)
+        - source_type: GraphNodeType dari source
+        - contribution_score: normalized score (untuk ranking)
+        - raw_score: pre-normalization score (untuk audit)
+        - role: AssociationRole (PRIMARY atau SECONDARY)
+        - created_at: waktu pencatatan
+
+    Field opsional:
+        - evidence: list nama evidence sources (default [])
+        - label: human-readable label (default "")
+        - margin_over_runner_up: margin vs rank berikutnya (default 0.0)
+        - analysis_version: versi algoritma (default "1.0")
+
+    Perbedaan dari DominantAssociation (transient):
+        - AssociationRecord memiliki raw_score (untuk audit/recompute)
+        - AssociationRecord memiliki association_id (unique PK)
+        - AssociationRecord memiliki analysis_version (evolution tracking)
+        - DominantAssociation hanya computed in-memory saat analyze()
+
+    Perbedaan dari MemoryGraphEdge (relationship):
+        - MemoryGraphEdge merepresentasikan hubungan antar node
+        - AssociationRecord merepresentasikan ranking provenance
+        - Keduanya bisa koeksis: edge untuk graph traversal, record untuk audit
+
+    Contoh penggunaan:
+        # Saat fragment baru di-persist:
+        records = []
+        for dominant in analysis.dominant_sources:
+            records.append(AssociationRecord(
+                association_id=str(uuid.uuid4()),
+                fragment_id=new_fragment_id,
+                source_id=dominant.source_id,
+                source_type=dominant.source_type,
+                contribution_score=dominant.contribution_score,
+                raw_score=raw_scores[dominant.source_id],  # from pool
+                role=dominant.role,
+                evidence=list(evidence_sources[dominant.source_id]),
+                label=dominant.label,
+                margin_over_runner_up=dominant.margin_over_runner_up,
+                created_at=envelope.timestamp,
+                analysis_version="1.0",
+            ))
+        storage.save_association_records(tx, records)
+
+        # Saat reconstruct dominance:
+        records = storage.get_dominant_sources_for_fragment(fragment_id)
+        primary = [r for r in records if r.role == AssociationRole.PRIMARY]
+        secondary = [r for r in records if r.role == AssociationRole.SECONDARY]
+    """
+    # === PRIMARY KEY ===
+    association_id: str  # UUID, unique per record
+
+    # === FOREIGN REFERENCES ===
+    fragment_id: str  # FK to fragments.id
+    source_id: str    # FK to topic_keys.id OR fragments.id (see source_type)
+    source_type: GraphNodeType  # TOPIC_KEY atau FRAGMENT
+
+    # === SCORES ===
+    contribution_score: float  # normalized score (0..1), dipakai ranking
+    raw_score: float           # pre-normalization score (0..1), untuk audit
+
+    # === RANKING ===
+    role: AssociationRole  # PRIMARY atau SECONDARY
+    margin_over_runner_up: float = 0.0  # margin vs rank berikutnya
+
+    # === OBSERVABILITY ===
+    evidence: list[str] = Field(default_factory=list)  # e.g. ["primary", "composite"]
+    label: str = ""  # human-readable (fragment_key atau topic title)
+
+    # === METADATA ===
+    created_at: datetime  # waktu pencatatan
+    analysis_version: str = "1.0"  # versi algoritma dominance
+
+
 # Rebuild ModelResponse setelah ResponseMetadata didefinisikan (forward reference).
 ModelResponse.model_rebuild()
 EngineResult.model_rebuild()
+# AssociationRecord tidak perlu rebuild (no forward refs)
+
+

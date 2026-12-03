@@ -38,6 +38,83 @@ Backward compat:
   - Semua pipeline baru wrapped dalam try/except
   - Jika gagal, pipeline existing tetap jalan
   - 75 test existing tidak terpengaruh
+
+[BATCH K.4 - STRUCTURED CLUES FROM CLARIFICATION]
+Clue user dari accumulated clarification context sekarang diteruskan
+ke AssociationEngine sebagai structured AssociationClue objects:
+  - POSITIVE clues: tokens bermakna dari combined_text (strength 0.7)
+  - EXCLUSION clues: tokens dari negation scope (strength 1.0)
+
+Ini memastikan clarification loop benar-benar berkontribusi pada
+association evidence, bukan sekadar akumulasi teks.
+
+[BATCH K.7 - ENVELOPE POSITIVE CLUES]
+Positive clues dari current user prompt (envelope.raw_text) sekarang
+diekstrak eksplisit dan diteruskan ke AssociationEngine:
+  - Source: "user_prompt" (distinct dari "user_clarification")
+  - Strength: 0.75 (current intent, stronger than accumulated)
+  - Filter: low-info tokens dibuang, excluded tokens difilter
+
+Melengkapi gap dari review arsitek: "positive clue dari prompt user
+belum dikumpulkan sebagai evidence eksplisit."
+
+[BATCH K.8 - PRE-RETRIEVAL ROUTING CONTROL]
+Routing sekarang BENAR-BENAR mengendalikan ruang pencarian, bukan
+hanya observability. Urutan di process_input:
+  1. Load TopicKeys + active state
+  2. Resolve active topic key object
+  3. Pre-retrieval routing (route_pre_retrieval)
+  4. Determine scope_key_id dari routing decision
+  5. Execute retrieval dengan scope
+  6. Enforce cancellation sebagai keputusan final
+  7. Decision gate + continuation protection
+
+Pemisahan tanggung jawab:
+  - Routing: menentukan RUANG PENCARIAN (bukan ownership)
+  - _analyze_turn: menentukan CLASSIFICATION (CONTINUE/NEW/REACTIVATE)
+  - _persist_memory: menentukan OWNERSHIP + HIERARCHY
+  - _determine_fragment_placement: menentukan POSISI STRUKTURAL
+
+Cancellation handling:
+  - Cancellation intent → route_type = NEW_TOPIC (final)
+  - Retrieval result di-override ke NO_MATCH (suppress global candidates)
+  - Continuation protection di-skip (tidak boleh override cancellation)
+  - TopicKey baru TIDAK otomatis dibuat — menunggu _analyze_turn + persist
+
+[BATCH M.3 - DOMINANCE PERSISTENCE WIRING]
+Setelah association analysis selesai, dominance ranking (PRIMARY + SECONDARY
+sources) di-persist ke association_records table via storage.save_association_records().
+
+Alur dalam TX1:
+    1. Save TopicKey (jika baru)
+    2. Save Payload
+    3. Save Fragment
+    4. Save structural edges (CONTINUES, CROSS_SESSION_LINK)
+    5. Save composite edges (jika composite)
+    6. Save association edges (cross-topic, cross-fragment)
+    7. Save association records (dominance ranking) ← NEW in M.3
+    8. Commit
+
+Idempotency: storage.save_association_records() pakai DELETE+INSERT per
+fragment_id, sehingga re-analyze fragment akan replace total dominance set.
+
+Raw score tracking:
+    Untuk M.3, raw_score = contribution_score (placeholder).
+    Enhancement lebih lanjut: expose raw_score dari AssociationEngine
+    untuk audit trail normalisasi yang akurat.
+
+[BATCH P.2 - ROUTING WITH ACCUMULATED CONTEXT]
+Pass accumulated clarification context ke TopicRouter untuk enriched
+local scoring. Router akan combine current envelope signal dengan
+clarification context (positive clues dari combined_text) untuk
+meningkatkan akurasi local match decision.
+
+Wiring:
+    - route_pre_retrieval(..., accumulated_clarification=clarification_ctx)
+    - route(..., accumulated_clarification=clarification_ctx)
+
+Cancellation detection tetap pakai current envelope saja (marker
+pembatalan lama tidak boleh terbawa ke turn baru).
 """
 
 import logging
@@ -58,7 +135,9 @@ from models import (
     HelperPropagationResult, CompositeSourceAnalysis, FragmentSourceContribution,
     TrendCandidate, TrendNodeType, ClarificationAccumulation, FragmentCandidateScore,
     GraphNodeType, AssociationClue, ClueType, AssociationAnalysis,
-    TopicRouteResult, MetadataValidationResult, ResponseMetadata,
+    TopicRouteResult, TopicRouteType,
+    MetadataValidationResult, ResponseMetadata,
+    AssociationRecord, AssociationRole, DominantAssociation,
 )
 from storage import MemoryStorage
 from retrieval import RetrievalEngine, RetrievalResult
@@ -72,6 +151,7 @@ from trend_navigation import TrendNavigator
 from response_metadata import ResponseMetadataResolver, MetadataDecision, ResolverDecision
 from topic_router import TopicRouter
 from association_engine import AssociationEngine
+from clue_builder import build_negation_scope_clues
 
 logger = logging.getLogger(__name__)
 
@@ -175,12 +255,117 @@ class MemoryEngine:
                 )
                 context_text = clarification_ctx.combined_text
 
+        # ==========================================
+        # 1. LOAD TOPIC KEYS DAN ACTIVE STATE
+        # ==========================================
+
         all_keys = self.storage.get_all_topic_keys()
-        active_topic_id, continuity_score = self._calculate_active_state(session_id)
+
+        active_topic_id, continuity_score = self._calculate_active_state(
+            session_id
+        )
+
+        # Resolve TopicKey dari SessionActiveState.
+        # Ini menjadi sumber identitas TopicKey aktif untuk routing.
+        # [BATCH K.8] Resolved SEKALI di sini dan dipakai untuk pre-routing
+        # maupun post-routing observability (tidak resolve 2x).
+        active_topic_key_obj: Optional[TopicKey] = None
+
+        if session_state and session_state.active_topic_key_id:
+            active_topic_key_obj = self.storage.get_topic_key(
+                session_state.active_topic_key_id
+            )
+
+        # ==========================================
+        # 2. PRE-RETRIEVAL ROUTING
+        # ==========================================
+
+        # Signal untuk routing diambil dari prompt saat ini.
+        # Jangan menggunakan combined clarification untuk cancellation
+        # karena marker pembatalan lama tidak boleh terbawa ke turn baru.
+        routing_signal = self.retrieval.extractor.extract(
+            envelope.raw_text,
+            ref_time,
+        )
+
+        pre_route: Optional[TopicRouteResult] = None
+
+        try:
+            # [BATCH P.2] Pass accumulated clarification context untuk
+            # enriched local scoring (positive clues boost).
+            pre_route = self.topic_router.route_pre_retrieval(
+                envelope=envelope,
+                session_state=session_state,
+                active_topic_key=active_topic_key_obj,
+                signal_profile=routing_signal,
+                accumulated_clarification=clarification_ctx,
+            )
+
+        except Exception as e:
+            # Jika routing gagal, jangan menghentikan pipeline.
+            # Gunakan global retrieval sebagai fallback.
+            logger.warning(
+                f"Pre-retrieval TopicRouter gagal: {e}. "
+                "Fallback ke global retrieval."
+            )
+
+        # ==========================================
+        # 3. DETERMINE RETRIEVAL SCOPE
+        # ==========================================
+
+        scope_key_id: Optional[str] = None
+
+        if (
+            pre_route is not None
+            and pre_route.route_type == TopicRouteType.ACTIVE_LOCAL_MATCH
+            and pre_route.local_matched
+        ):
+            scope_key_id = pre_route.selected_topic_key_id
+
+            if scope_key_id:
+                # Pastikan ID aktif yang digunakan retrieval konsisten
+                # dengan hasil keputusan pre-routing.
+                active_topic_id = scope_key_id
+
+                logger.info(
+                    f"LOCAL-FIRST ROUTING: retrieval dibatasi ke "
+                    f"TopicKey {scope_key_id}"
+                )
+
+            else:
+                # Kondisi tidak konsisten: local match tetapi tidak punya ID.
+                # Jangan menjalankan scoped retrieval tanpa identitas.
+                logger.warning(
+                    "Local match tidak memiliki selected_topic_key_id. "
+                    "Fallback ke global retrieval."
+                )
+
+        else:
+            logger.info(
+                "GLOBAL ROUTING: retrieval akan memeriksa seluruh TopicKey."
+            )
+
+        # ==========================================
+        # 4. PREPARE RETRIEVAL EVIDENCE
+        # ==========================================
+
         relevant_fragments = self._get_relevant_fragments(all_keys)
+
         global_token_counts = self.storage.get_global_token_counts()
-        graph_evidence = self._build_graph_evidence(all_keys, relevant_fragments, active_topic_id)
-        fragment_graph_scores = self._compute_fragment_graph_scores(relevant_fragments)
+
+        graph_evidence = self._build_graph_evidence(
+            all_keys,
+            relevant_fragments,
+            active_topic_id,
+        )
+
+        fragment_graph_scores = self._compute_fragment_graph_scores(
+            relevant_fragments
+        )
+
+        # ==========================================
+        # 5. EXECUTE RETRIEVAL WITH ROUTING SCOPE
+        # ==========================================
 
         retrieval_result = self.retrieval.retrieve(
             input_text=context_text,
@@ -193,10 +378,60 @@ class MemoryEngine:
             cross_session_evidence=graph_evidence,
             fragment_graph_scores=fragment_graph_scores,
             clarification=clarification_ctx,
+            scope_key_id=scope_key_id,
+            global_topic_key_count=len(all_keys),  # [BATCH P.3]
         )
 
-        decision = self._make_decision(retrieval_result, active_pending)
-        decision = self._apply_continuation_protection(decision, retrieval_result)
+        # ==========================================
+        # 6. ENFORCE EXPLICIT TOPIC CANCELLATION
+        # ==========================================
+
+        # Jika pre-routing mendeteksi cancellation (user eksplisit ingin
+        # topik baru), hasil retrieval global TIDAK BOLEH menentukan topik.
+        # Override ke NO_MATCH untuk menekan pemilihan kandidat global.
+        #
+        # Catatan: asosiasi dengan topik lama masih bisa dianalisis oleh
+        # AssociationEngine nanti (tidak dihapus di sini).
+        if (
+            pre_route is not None
+            and pre_route.route_type == TopicRouteType.NEW_TOPIC
+        ):
+            retrieval_result = retrieval_result.model_copy(
+                update={
+                    "decision_type": DecisionType.NO_MATCH,
+                    "candidates": [],
+                    "selected_key_id": None,
+                    "selected_fragment_ids": [],
+                    "selected_fragment_scores": {},
+                    "evidence_summary": "",
+                    "analysis_notes": (
+                        "Explicit cancellation detected by pre-retrieval "
+                        "routing. Global candidate selection was suppressed."
+                    ),
+                    "cancellation_intent": True,
+                }
+            )
+
+        decision = self._make_decision(
+            retrieval_result,
+            active_pending,
+        )
+
+        # [BATCH K.8] Cancellation adalah keputusan final.
+        # Continuation protection tidak boleh mengubahnya kembali
+        # menjadi UNRESOLVED_CONTINUATION.
+        #
+        # Catatan: kondisi ini memeriksa `pre_route`, BUKAN `topic_route`
+        # pasca-retrieval. topic_route pasca-retrieval juga bisa NEW_TOPIC
+        # ketika global search tidak menemukan kandidat — itu bukan cancellation.
+        if not (
+            pre_route is not None
+            and pre_route.route_type == TopicRouteType.NEW_TOPIC
+        ):
+            decision = self._apply_continuation_protection(
+                decision,
+                retrieval_result,
+            )
 
         trend_candidates = self._resolve_trend_candidates(
             decision=decision,
@@ -262,20 +497,41 @@ class MemoryEngine:
             )
             retrieved_memories = self._attach_evidence_metadata(exact_memories, retrieval_result)
 
-        active_topic_key_obj: Optional[TopicKey] = None
-        if session_state and session_state.active_topic_key_id:
-            active_topic_key_obj = self.storage.get_topic_key(session_state.active_topic_key_id)
+        # ==========================================
+        # POST-RETRIEVAL ROUTING OBSERVABILITY
+        # ==========================================
+        #
+        # [BATCH K.8] active_topic_key_obj sudah di-resolve di step 1,
+        # tidak perlu resolve ulang.
+        #
+        # Jika pre_route ada, coba dapatkan hasil route() pasca-retrieval
+        # untuk observability lengkap (menjelaskan hasil routing + kandidat
+        # global). Jika gagal, pertahankan keputusan pre-routing.
+        #
+        # Jika pre_route None (routing gagal di awal), jangan mencoba
+        # post-routing — kita sudah dalam mode fallback.
 
-        topic_route: Optional[TopicRouteResult] = None
-        try:
-            topic_route = self.topic_router.route(
-                envelope=envelope,
-                session_state=session_state,
-                active_topic_key=active_topic_key_obj,
-                retrieval_result=retrieval_result,
-            )
-        except Exception as e:
-            logger.warning(f"TopicRouter gagal (observability only): {e}")
+        topic_route: Optional[TopicRouteResult] = pre_route
+
+        if pre_route is not None:
+            try:
+                # [BATCH P.2] Pass accumulated clarification context untuk
+                # konsistensi dengan pre-retrieval routing decision.
+                topic_route = self.topic_router.route(
+                    envelope=envelope,
+                    session_state=session_state,
+                    active_topic_key=active_topic_key_obj,
+                    retrieval_result=retrieval_result,
+                    accumulated_clarification=clarification_ctx,
+                )
+
+            except Exception as e:
+                logger.warning(
+                    f"Post-retrieval TopicRouter gagal: {e}"
+                )
+
+                # Pertahankan keputusan pre-routing jika observability gagal.
+                topic_route = pre_route
 
         if self.context_builder and self.llm_client:
             active_topic_title = None
@@ -351,6 +607,9 @@ class MemoryEngine:
         association_analysis: Optional[AssociationAnalysis] = None
 
         if analysis.classification != MemoryClassification.DISCARD:
+            # [BATCH K.4] Pass clarification_ctx agar structured clues
+            # dari accumulated clarification ikut dianalisis oleh
+            # AssociationEngine.
             created_fragment_id, placement, propagation, association_analysis = self._persist_memory(
                 envelope,
                 assistant_response,
@@ -359,6 +618,7 @@ class MemoryEngine:
                 active_topic_id,
                 composite_analysis=composite_analysis,
                 resolver_decision=resolver_decision,
+                clarification_ctx=clarification_ctx,
             )
 
         self._update_session_state(
@@ -1291,11 +1551,12 @@ class MemoryEngine:
             return None
 
     # ==========================================
-    # [BATCH G] ASSOCIATION CLUE BUILDING
+    # [BATCH G + K.7] ASSOCIATION CLUE BUILDING
     # ==========================================
 
     def _build_association_clues(
         self,
+        envelope: InputEnvelope,
         resolver_decision: Optional[ResolverDecision],
         signal_profile,
         response_text: str,
@@ -1307,6 +1568,13 @@ class MemoryEngine:
             1. ResolverDecision.usable_positive_clues (jika metadata valid)
             2. ResolverDecision.usable_negative_clues
             3. SignalProfile.excluded_tokens → EXCLUSION clues
+
+        [BATCH K.7] Source tambahan:
+            4. Envelope POSITIVE clues (current prompt user)
+               - Extracted via clarification_state.build_envelope_clues
+               - Strength 0.75 (current intent, stronger than accumulated)
+               - Source "user_prompt" (distinct dari "user_clarification")
+               - Filtered: low-info tokens + excluded tokens dibuang
         """
         clues: List[AssociationClue] = []
 
@@ -1329,19 +1597,111 @@ class MemoryEngine:
                         strength=0.5,
                     ))
 
-        # 2. SignalProfile exclusion → EXCLUSION clues
+        # [BATCH O.2] 2. Negation scope → EXCLUSION clues (scope-aware)
+        #
+        # Menggunakan clue_builder.build_negation_scope_clues untuk
+        # mempertahankan scope metadata (marker, round, status).
+        # Fallback ke excluded_tokens jika negation_scopes kosong
+        # (backward compat dengan signal yang belum punya scope info).
+        excluded_tokens: List[str] = []
         if signal_profile is not None:
-            excluded = getattr(signal_profile, "excluded_tokens", None) or []
-            if excluded:
-                clues.append(AssociationClue(
-                    clue_type=ClueType.EXCLUSION,
-                    tokens=list(excluded),
+            negation_scopes = getattr(signal_profile, "negation_scopes", None) or []
+            if negation_scopes:
+                # Preferred path: scope-aware conversion
+                scope_clues, excluded_tokens = build_negation_scope_clues(
+                    negation_scopes=negation_scopes,
+                    scope_round=None,  # Direct input (bukan dari clarification)
+                    scope_status="ACTIVE",
                     source="signal",
                     strength=1.0,
-                    rejected_target_ids=[],
-                ))
+                )
+                if scope_clues:
+                    clues.extend(scope_clues)
+            else:
+                # Fallback: backward compat dengan signal tanpa scope info
+                excluded = getattr(signal_profile, "excluded_tokens", None) or []
+                excluded_tokens = list(excluded)
+                if excluded_tokens:
+                    clues.append(AssociationClue(
+                        clue_type=ClueType.EXCLUSION,
+                        tokens=excluded_tokens,
+                        source="signal",
+                        strength=1.0,
+                        rejected_target_ids=[],
+                    ))
+
+        # [BATCH K.7] 3. Envelope POSITIVE clues dari current prompt user
+        # Ini melengkapi gap: "positive clue dari prompt user belum
+        # dikumpulkan sebagai evidence eksplisit"
+        try:
+            envelope_clues = self.clarification_state.build_envelope_clues(
+                envelope=envelope,
+                excluded_tokens=excluded_tokens if excluded_tokens else None,
+            )
+            if envelope_clues:
+                clues.extend(envelope_clues)
+        except Exception as e:
+            logger.warning(
+                f"Failed to build envelope clues (non-fatal): {e}"
+            )
 
         return clues
+
+    # ==========================================
+    # [BATCH M.3] ASSOCIATION RECORDS BUILDER
+    # ==========================================
+
+    def _build_association_records(
+        self,
+        fragment_id: str,
+        association_analysis: AssociationAnalysis,
+        created_at: datetime,
+    ) -> List[AssociationRecord]:
+        """
+        [BATCH M.3] Convert DominantAssociation list ke AssociationRecord list
+        untuk persistence.
+
+        Setiap DominantAssociation (PRIMARY/SECONDARY) jadi satu AssociationRecord
+        dengan UUID unik sebagai association_id.
+
+        Args:
+            fragment_id: ID fragment yang dianalisis (subject)
+            association_analysis: output dari AssociationEngine.analyze()
+            created_at: timestamp pencatatan (biasanya envelope.timestamp)
+
+        Returns:
+            List[AssociationRecord] — bisa kosong jika tidak ada dominant sources.
+
+        Catatan raw_score:
+            Untuk M.3, raw_score = contribution_score (placeholder).
+            Enhancement masa depan: expose raw_score dari AssociationEngine
+            untuk audit trail normalisasi yang akurat.
+        """
+        if association_analysis is None:
+            return []
+
+        records: List[AssociationRecord] = []
+        for dominant in association_analysis.dominant_sources or []:
+            if not dominant.source_id:
+                continue
+
+            record = AssociationRecord(
+                association_id=str(uuid.uuid4()),
+                fragment_id=fragment_id,
+                source_id=dominant.source_id,
+                source_type=dominant.source_type,
+                contribution_score=dominant.contribution_score,
+                raw_score=dominant.contribution_score,  # Placeholder untuk M.3
+                role=dominant.role,
+                evidence=[],  # DominantAssociation tidak expose evidence; bisa ditambah nanti
+                label=dominant.label or "",
+                margin_over_runner_up=dominant.margin_over_runner_up or 0.0,
+                created_at=created_at,
+                analysis_version="1.0",
+            )
+            records.append(record)
+
+        return records
 
     # ==========================================
     # FRAGMENT IDENTITY (M3) — BATCH 2 + G
@@ -1659,6 +2019,7 @@ class MemoryEngine:
         old_active_id: Optional[str],
         composite_analysis: Optional[CompositeSourceAnalysis] = None,
         resolver_decision: Optional[ResolverDecision] = None,
+        clarification_ctx: Optional[ClarificationAccumulation] = None,
     ) -> Tuple[
         Optional[str],
         Optional[FragmentPlacementResult],
@@ -1668,15 +2029,35 @@ class MemoryEngine:
         """
         Transaksi Penyimpanan Memori (Fail-Closed).
 
-        URUTAN:
-            exact text -> extract identity -> compress
-            -> pre-generate fragment_id
-            -> association analysis
-            -> TX1: persist topic/payload/fragment/edges (structural + composite + association) -> COMMIT
-            -> TX2: helper propagation (delegate ke HelperPropagationManager)
+        URUTAN TX1:
+            1. Save TopicKey (jika baru)
+            2. Save Payload
+            3. Save Fragment
+            4. Save structural edges (CONTINUES / CROSS_SESSION_LINK)
+            5. Save composite edges (REFERENCES dari composite sources)
+            6. Save association edges (cross-topic, cross-fragment)
+            7. Save association records (dominance PRIMARY/SECONDARY) ← BATCH M.3
+            8. Commit
+
+        URUTAN TX2:
+            1. Helper propagation (child → parent → root → TopicKey)
 
         [BATCH G] Return type diperluas: Tuple 4 elemen
             (fragment_id, placement, propagation, association_analysis)
+
+        [BATCH K.4] Parameter clarification_ctx ditambahkan untuk
+            meneruskan structured clues dari accumulated clarification
+            ke AssociationEngine.
+
+        [BATCH K.8] routing decision TIDAK mengubah logic di sini.
+        Ownership tetap ditentukan oleh analysis.classification +
+        retrieval.selected_key_id (bukan pre_route.selected_topic_key_id).
+        Hierarki tetap ditentukan oleh _determine_fragment_placement.
+        Ini sesuai prinsip: routing = ruang pencarian, bukan ownership.
+
+        [BATCH M.3] Dominance ranking sekarang dipersist ke association_records
+            table. Idempotent: re-analyze fragment akan replace total records
+            (DELETE + INSERT per fragment_id di storage layer).
         """
         raw_content = f"User: {envelope.raw_text}\nAI: {response}"
 
@@ -1824,12 +2205,33 @@ class MemoryEngine:
             all_keys = self.storage.get_all_topic_keys()
             candidate_fragments = self._get_relevant_fragments(all_keys)
 
+            # [BATCH K.7] Build clues dari 3 sumber:
+            #   1. metadata LLM (POSITIVE + NEGATIVE)
+            #   2. signal profile (EXCLUSION dari negation scope)
+            #   3. envelope prompt (POSITIVE dari current user input)
             clues = self._build_association_clues(
+                envelope=envelope,
                 resolver_decision=resolver_decision,
                 signal_profile=retrieval.signal_profile,
                 response_text=response,
             )
 
+            # [BATCH K.4] Tambahkan structured clues dari accumulated
+            # clarification (POSITIVE dari combined_text, EXCLUSION dari
+            # negation scope). Ini memastikan clarification loop benar-benar
+            # berkontribusi pada association evidence.
+            try:
+                clarification_clues = self.clarification_state.build_structured_clues(
+                    clarification_ctx
+                )
+                if clarification_clues:
+                    clues = list(clues) + list(clarification_clues)
+            except Exception as e:
+                logger.warning(
+                    f"Failed to build clarification clues (non-fatal): {e}"
+                )
+
+            # [BATCH L.5] Pass parent_fragment_id untuk dominance ranking
             association_analysis = self.association_engine.analyze(
                 new_fragment_identity=fragment_identity,
                 primary_topic_key_id=key_id,
@@ -1842,13 +2244,17 @@ class MemoryEngine:
                     resolver_decision.metadata
                     if resolver_decision is not None else None
                 ),
+                parent_fragment_id=(
+                    placement.parent_fragment_id
+                    if placement is not None else None
+                ),
             )
         except Exception as e:
             logger.warning(f"AssociationEngine analyze gagal (non-fatal): {e}")
             association_analysis = None
 
         # ==========================================
-        # TX1: exact memory + topic + fragment + ALL edges
+        # TX1: exact memory + topic + fragment + ALL edges + DOMINANCE RECORDS
         # ==========================================
         try:
             with self.storage.transaction() as tx:
@@ -1921,6 +2327,27 @@ class MemoryEngine:
                     association_analysis=association_analysis,
                     envelope_timestamp=envelope.timestamp,
                 )
+
+                # [BATCH M.3] Persist dominance records
+                # Graceful degradation: failure here tidak block fragment save
+                try:
+                    if association_analysis is not None:
+                        records = self._build_association_records(
+                            fragment_id=new_fragment_id,
+                            association_analysis=association_analysis,
+                            created_at=envelope.timestamp,
+                        )
+                        if records:
+                            saved_count = self.storage.save_association_records(tx, records)
+                            logger.debug(
+                                f"Dominance records saved: {saved_count} "
+                                f"for fragment {new_fragment_id[:8]}"
+                            )
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to save dominance records (non-fatal): {e}. "
+                        f"Fragment {new_fragment_id[:8]} tetap tersimpan."
+                    )
 
             logger.info(f"Memori tersimpan: Fragment {fragment.fragment_id}")
         except Exception as e:

@@ -61,11 +61,48 @@ Menambahkan DYNAMIC CROSS-MEMORY SOURCE DISCOVERY:
     Backward compatibility:
         include_discovered=True (default) → perilaku baru
         include_discovered=False → perilaku lama (hanya retrieved_memories)
+
+[L.7 AUDIT ITEM 6] COMPOSITE MASUK KONTRAK KALIBRASI YANG SAMA
+Masalah sebelumnya:
+    contribution_score = min(1.0, max(token_ratio, helper_ratio) + BONUS)
+
+    Karena ada cap min(1.0, ...), pihak downstream TIDAK DAPAT
+    merekonstruksi basis overlap dengan cara mengurangi bonus.
+    Contoh: overlap 0.95 + bonus 0.15 → capped 1.0.
+            Strip 0.15 menghasilkan 0.85, padahal overlap asli 0.95.
+            Informasi hilang.
+
+Perbaikan:
+    _analyze_single_source() sekarang MENYERAHKAN basis overlap secara
+    eksplisit, sehingga kalibrasi di association_engine tidak perlu
+    menebak dengan pengurangan:
+
+        base_overlap_score : max(token_ratio, helper_ratio) SEBELUM bonus
+        evidence_support   : nilai aktual per evidence name
+                             {"token": token_ratio,
+                              "helper": helper_ratio,
+                              "graph": fragment_graph_score}
+
+    contribution_score TETAP tidak berubah (backward compat). Ia masih
+    dipakai untuk threshold composite detection dan sorting, sehingga
+    perilaku deteksi composite tidak bergeser.
+
+    evidence_support hanya berisi evidence yang LOLOS threshold validasi,
+    konsisten dengan aturan family validation di association_engine.
+    Nilai ini dipakai untuk:
+        - independence check (bandingkan bukti aktual antar jalur)
+        - evidence_confidence (rata-rata support bukti valid)
+
+    Catatan perbedaan token pool:
+        Composite menilai overlap terhadap resp_tokens (jawaban AI),
+        sedangkan primary/parent menilai terhadap signal_tokens
+        (identitas fragment). Perbedaan ini TIDAK dihilangkan — ia
+        dicatat pada trace sehingga auditor tahu basis perbandingan.
 """
 
 import logging
 import re
-from typing import List, Optional, Set
+from typing import List, Optional, Set, Dict
 
 from config import CONFIG
 from models import (
@@ -432,6 +469,13 @@ class CompositeMemoryAnalyzer:
             5. Validate evidence families (minimal 2).
             6. Hitung contribution score (dengan cross-topic bonus).
             7. Check contribution >= MIN_SOURCE_CONTRIBUTION_SCORE.
+
+        [L.7 AUDIT ITEM 6] Dua nilai tambahan diserahkan ke downstream:
+            base_overlap_score : max(token_ratio, helper_ratio) SEBELUM bonus
+            evidence_support   : nilai aktual per evidence yang lolos threshold
+
+        Keduanya memungkinkan association_engine melakukan kalibrasi tanpa
+        menebak basis overlap dari contribution_score yang sudah di-cap.
         """
         cs = CONFIG.composite
 
@@ -453,6 +497,14 @@ class CompositeMemoryAnalyzer:
         evidence_names: List[str] = ["token"]
         families: Set[EvidenceFamily] = {EvidenceFamily.LEXICAL}
 
+        # [L.7 ITEM 6] Support aktual per evidence (hanya yang lolos threshold)
+        evidence_support: Dict[str, float] = {"token": token_ratio}
+        # [L.7 AUDIT KETIGA ITEM 4] Identitas KONKRET bukti per evidence.
+        # Basis composite = resp_tokens. Term adalah irisan aktual,
+        # sehingga downstream bisa membedakan token=["modal"] dari
+        # token=["penjualan"] meskipun nama evidence sama-sama "token".
+        evidence_terms: Dict[str, list] = {"token": sorted(overlap)}
+
         # Helper overlap
         helper_text = (
             frag.aggregated_helper_description
@@ -462,22 +514,32 @@ class CompositeMemoryAnalyzer:
         helper_tokens = self._tokenize(helper_text)
         helper_ratio = 0.0
         if helper_tokens:
-            helper_ratio = len(resp_tokens.intersection(helper_tokens)) / len(helper_tokens)
+            helper_overlap = resp_tokens.intersection(helper_tokens)
+            helper_ratio = len(helper_overlap) / len(helper_tokens)
             if helper_ratio >= cs.MIN_SOURCE_TOKEN_OVERLAP:
                 evidence_names.append("helper")
                 families.add(EvidenceFamily.CONTEXTUAL)
+                evidence_support["helper"] = helper_ratio
+                evidence_terms["helper"] = sorted(helper_overlap)
 
         # Graph score
         if mem.fragment_graph_score >= CONFIG.evidence.EVIDENCE_SUPPORT_THRESHOLD:
             evidence_names.append("graph")
             families.add(EvidenceFamily.RELATIONAL)
+            evidence_support["graph"] = mem.fragment_graph_score
+            # Bukti graph diidentifikasi oleh fragment sumbernya
+            evidence_terms["graph"] = [frag.fragment_id]
 
         # Validate evidence families (anti-false-composite)
         if len(families) < cs.MIN_SOURCE_EVIDENCE_FAMILIES:
             return None
 
         # Contribution score
-        contribution = max(token_ratio, helper_ratio)
+        # [L.7 ITEM 6] base_overlap disimpan SEBELUM bonus dan SEBELUM cap,
+        # sehingga downstream tidak perlu merekonstruksi dengan pengurangan.
+        base_overlap = max(token_ratio, helper_ratio)
+
+        contribution = base_overlap
         is_cross = (
             primary_topic_key_id is not None
             and frag.topic_key_id != primary_topic_key_id
@@ -496,6 +558,10 @@ class CompositeMemoryAnalyzer:
             contribution_score=contribution,
             supporting_evidence_names=evidence_names,
             is_cross_topic=is_cross,
+            # [L.7 ITEM 6] Basis overlap murni + support aktual per evidence
+            base_overlap_score=base_overlap,
+            evidence_support=evidence_support,
+            evidence_terms=evidence_terms,
         )
 
     # ==========================================
@@ -516,3 +582,4 @@ class CompositeMemoryAnalyzer:
         min_len = CONFIG.signal.MIN_TOKEN_LENGTH
         raw = re.findall(r'\b\w+\b', text.lower())
         return {t for t in raw if len(t) >= min_len}
+

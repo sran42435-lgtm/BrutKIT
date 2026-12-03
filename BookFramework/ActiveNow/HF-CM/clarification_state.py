@@ -9,11 +9,47 @@ Tanggung jawab:
 - Mengelola candidate scope (retained vs permanently excluded)
 - Mendeteksi explicit cancellation
 - Mem-persist state klarifikasi
+- [BATCH K.3] Build structured clues dari akumulasi klarifikasi
+- [BATCH K.6] Build structured clues dari envelope (current prompt user)
 
 Prinsip:
   SHORT INPUT != AUTOMATICALLY RELEVANT
   DROPPED CANDIDATE = PERMANENTLY EXCLUDED (tidak boleh kembali)
   NEGATION IS SCOPE-AWARE ("bukan X" != "X bukan?")
+
+[BATCH K.3] STRUCTURED CLUE BUILDING
+Menambahkan method build_structured_clues() yang mengubah text-based
+clarification (combined_text + excluded_tokens + negation_scopes)
+menjadi objek AssociationClue terstruktur. Output ini dipakai oleh
+AssociationEngine untuk memastikan clue user (dari accumulated
+clarification loop) benar-benar menjadi evidence association, bukan
+sekadar teks yang terkumpul.
+
+[BATCH K.6] ENVELOPE POSITIVE CLUES
+Menambahkan method build_envelope_clues() yang mengekstrak POSITIVE
+clues dari prompt user saat ini (envelope.raw_text). Ini melengkapi
+gap yang diidentifikasi review arsitek: "positive clue dari prompt
+user belum dikumpulkan sebagai evidence eksplisit."
+
+Perbedaan dengan build_structured_clues:
+  - build_structured_clues: dari akumulasi (original + history), bisa
+    mengandung EXCLUSION clues dari negation scope
+  - build_envelope_clues: dari current prompt saja, hanya POSITIVE clues
+    (negation di-handle terpisah via SignalProfile.excluded_tokens)
+
+[BATCH O.3] SCOPE-AWARE NEGATION IN CLARIFICATION
+build_structured_clues() sekarang memakai clue_builder.build_negation_scope_clues
+untuk mengkonversi NegationScope menjadi AssociationClue dengan scope metadata
+(negation_marker, scope_round, scope_status). Ini mempertahankan informasi
+scope yang sebelumnya hilang saat hanya excluded_tokens yang diteruskan.
+
+Backward compat: jika negation_scopes kosong (test lama, atau signal tanpa
+scope info), fallback ke behavior Batch K.3 (pakai excluded_tokens).
+
+Future enhancement (Batch O.4+):
+  - scope_status bisa di-set ke "RESOLVED" atau "EXPIRED" berdasarkan
+    lifecycle (e.g. user membahas ulang topik yang sebelumnya di-exclude
+    di session baru → status berubah jadi EXPIRED)
 """
 
 import re
@@ -25,7 +61,11 @@ from config import CONFIG
 from models import (
     InputEnvelope, PendingState, PendingStatus, TopicKey,
     CandidateScore, ClarificationAccumulation, TokenQuality,
+    # [BATCH K.3] New imports for structured clue building
+    AssociationClue, ClueType,
 )
+# [BATCH O.3] Import scope-aware clue builder
+from clue_builder import build_negation_scope_clues
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +83,10 @@ STRONG_NOVELTY_INDICATORS: frozenset = frozenset({
 # Pola identifier simbolik yang tidak ditangkap \b\w+\b.
 # "C++" -> ["c++"], bukan ["c"].
 SYMBOL_IDENTITY_PATTERN = re.compile(r"[a-z0-9_]+(?:\+\+|\+|#)+", re.IGNORECASE)
+
+# [BATCH K.3] Tokenisasi pattern untuk clue extraction.
+# Dipakai oleh build_structured_clues() agar konsisten dengan SignalExtractor.
+_CLUE_TOKEN_PATTERN = re.compile(r'\b\w+\b', re.UNICODE)
 
 
 # ==========================================
@@ -471,3 +515,253 @@ class ClarificationStateManager:
 
         pending.assistant_question = question
         pending.last_updated_at = envelope.timestamp
+
+    # ==========================================
+    # [BATCH K.3 + O.3] STRUCTURED CLUE BUILDING
+    # ==========================================
+
+    def build_structured_clues(
+        self,
+        clarification: Optional[ClarificationAccumulation],
+    ) -> List[AssociationClue]:
+        """
+        [BATCH K.3] Bangun structured AssociationClues dari akumulasi klarifikasi.
+
+        [BATCH O.3] EXCLUSION clues sekarang scope-aware:
+        - Pakai clue_builder.build_negation_scope_clues untuk convert
+          clarification.negation_scopes → AssociationClue dengan metadata
+          (negation_marker, scope_round, scope_status).
+        - Fallback ke excluded_tokens jika negation_scopes kosong
+          (backward compat untuk test lama / signal tanpa scope info).
+
+        Dua kategori clue yang dihasilkan:
+            1. POSITIVE clues:
+               - Tokens bermakna dari combined_text (original + seluruh history)
+               - Filter: panjang >= MIN_TOKEN_LENGTH, bukan low-information,
+                 bukan excluded tokens (menghindari kontradiksi internal)
+               - Strength: 0.70 (medium-high, karena dari user explicit)
+               - Source: "user_clarification"
+
+            2. EXCLUSION clues (scope-aware via Batch O.3):
+               - Tokens dari negation_scopes (preferred path, scope-aware)
+               - ATAU dari excluded_tokens (fallback, backward compat)
+               - Strength: 1.0 (hard signal — user eksplisit menolak)
+               - Source: "user_negation"
+               - Scope metadata: marker, round, status terisi
+
+        Prinsip kunci:
+            - Tidak semua token = clue. Low-information tokens dibuang.
+            - Token yang sudah di-exclude TIDAK boleh jadi POSITIVE clue
+              (jika user bilang "yang penting bukan cpp", "cpp" tidak
+              boleh sekaligus jadi POSITIVE clue).
+            - EXCLUSION clues bersifat HARD — AssociationEngine akan
+              drop target yang match exclusion tokens.
+            - POSITIVE clues bersifat SOFT BOOST — menaikkan skor target
+              yang match via _apply_clues mechanism.
+
+        Args:
+            clarification: ClarificationAccumulation hasil build_accumulation().
+                Boleh None — returns empty list jika tidak ada akumulasi.
+
+        Returns:
+            List[AssociationClue] — bisa kosong jika tidak ada evidence.
+        """
+        if clarification is None:
+            return []
+
+        clues: List[AssociationClue] = []
+
+        # --- EXCLUSION clues (hard rejection, scope-aware via Batch O.3) ---
+        excluded_tokens: List[str] = []
+        negation_scopes = clarification.negation_scopes or []
+
+        if negation_scopes:
+            # [BATCH O.3] Preferred path: scope-aware conversion
+            # Pass round_number untuk lifecycle metadata
+            scope_clues, scope_excluded = build_negation_scope_clues(
+                negation_scopes=negation_scopes,
+                scope_round=clarification.round_number,
+                scope_status="ACTIVE",  # Default; future batches handle RESOLVED/EXPIRED
+                source="user_negation",
+                strength=1.0,
+            )
+            if scope_clues:
+                clues.extend(scope_clues)
+            excluded_tokens = scope_excluded
+
+            # [BATCH O.3] Merge dengan excluded_tokens dari clarification
+            # (yang mungkin berisi dropped candidates dari narrowing, bukan
+            # dari negation scope). Ini memastikan semua excluded tokens
+            # ter-filter dari POSITIVE clue di bawah.
+            additional_excluded = [
+                t for t in (clarification.excluded_tokens or [])
+                if t.lower() not in {e.lower() for e in scope_excluded}
+            ]
+            if additional_excluded:
+                # Tambahkan EXCLUSION clue untuk dropped candidates (non-scope)
+                # dengan scope_round=None (bukan dari negation)
+                clues.append(AssociationClue(
+                    clue_type=ClueType.EXCLUSION,
+                    tokens=additional_excluded,
+                    source="user_negation",
+                    strength=1.0,
+                    rejected_target_ids=[],
+                    negation_marker=None,  # Bukan dari negation scope
+                    scope_round=None,
+                    scope_status="ACTIVE",
+                ))
+                excluded_tokens = list(set(excluded_tokens + additional_excluded))
+        else:
+            # [BATCH O.3] Fallback: backward compat dengan Batch K.3
+            # (test lama yang tidak set negation_scopes)
+            raw_excluded = list(clarification.excluded_tokens or [])
+            if raw_excluded:
+                clues.append(AssociationClue(
+                    clue_type=ClueType.EXCLUSION,
+                    tokens=raw_excluded,
+                    source="user_negation",
+                    strength=1.0,
+                    rejected_target_ids=[],
+                    negation_marker=None,
+                    scope_round=None,
+                    scope_status="ACTIVE",
+                ))
+                excluded_tokens = raw_excluded
+
+        # --- POSITIVE clues (soft boost) ---
+        # Tokenize combined_text (sumber kebenaran akumulasi)
+        combined_text = (clarification.combined_text or "").strip()
+        if not combined_text:
+            return clues  # No positive clues possible
+
+        # Load low-info set sekali untuk efisiensi
+        low_info_set = CONFIG.token_quality.LOW_INFORMATION_TOKENS
+        min_token_len = CONFIG.signal.MIN_TOKEN_LENGTH
+        max_clues = CONFIG.response_metadata.MAX_POSITIVE_CLUES
+
+        # Build exclusion set untuk filter
+        excluded_set = {t.lower() for t in excluded_tokens}
+
+        # Extract meaningful tokens
+        raw_tokens = _CLUE_TOKEN_PATTERN.findall(combined_text.lower())
+        meaningful_tokens: List[str] = []
+        seen: set = set()
+        for t in raw_tokens:
+            if len(t) < min_token_len:
+                continue
+            if t in low_info_set:
+                continue
+            if t in excluded_set:
+                # Token yang user tolak tidak boleh jadi POSITIVE clue
+                continue
+            if t in seen:
+                # Deduplicate (user bisa menyebut kata sama berulang)
+                continue
+            seen.add(t)
+            meaningful_tokens.append(t)
+
+        if not meaningful_tokens:
+            return clues
+
+        # Limit jumlah tokens dalam satu clue (MAX_POSITIVE_CLUES)
+        # Seluruh clarification dijadikan SATU clue (bukan per-token)
+        # agar AssociationEngine dapat menghitung overlap_ratio dengan
+        # denominator yang konsisten.
+        limited_tokens = meaningful_tokens[:max_clues]
+
+        clues.append(AssociationClue(
+            clue_type=ClueType.POSITIVE,
+            tokens=limited_tokens,
+            source="user_clarification",
+            strength=0.70,
+        ))
+
+        return clues
+
+    # ==========================================
+    # [BATCH K.6] ENVELOPE POSITIVE CLUES
+    # ==========================================
+
+    def build_envelope_clues(
+        self,
+        envelope: InputEnvelope,
+        excluded_tokens: Optional[List[str]] = None,
+    ) -> List[AssociationClue]:
+        """
+        [BATCH K.6] Bangun POSITIVE clues dari prompt user saat ini.
+
+        Melengkapi gap yang diidentifikasi review arsitek:
+            "positive clue dari prompt user belum dikumpulkan sebagai
+             evidence eksplisit"
+
+        Perbedaan dengan build_structured_clues:
+            - build_structured_clues: dari akumulasi (original + history),
+              bisa mengandung EXCLUSION clues dari negation scope
+            - build_envelope_clues: dari current prompt saja, hanya POSITIVE
+              clues (negation sudah di-handle via SignalProfile.excluded_tokens
+              di memory_engine._build_association_clues)
+
+        Args:
+            envelope: InputEnvelope dari prompt user saat ini.
+            excluded_tokens: Optional list tokens yang harus difilter dari
+                POSITIVE clue (misal dari SignalProfile.excluded_tokens).
+                Jika None, tidak ada filter exclusion.
+
+        Returns:
+            List[AssociationClue] — biasanya 0 atau 1 POSITIVE clue.
+            Empty list jika envelope kosong atau hanya low-info tokens.
+
+        Prinsip:
+            - Strength: 0.75 (sedikit lebih tinggi dari user_clarification
+              karena ini current intent user, bukan akumulasi history)
+            - Source: "user_prompt" (berbeda dari "user_clarification")
+            - Low-info tokens selalu difilter
+            - Excluded tokens difilter jika diberikan
+            - Deduplicate tokens
+            - Limit ke MAX_POSITIVE_CLUES
+        """
+        if envelope is None:
+            return []
+
+        raw_text = (envelope.raw_text or "").strip()
+        if not raw_text:
+            return []
+
+        # Load config values
+        low_info_set = CONFIG.token_quality.LOW_INFORMATION_TOKENS
+        min_token_len = CONFIG.signal.MIN_TOKEN_LENGTH
+        max_clues = CONFIG.response_metadata.MAX_POSITIVE_CLUES
+
+        # Build exclusion set (lowercase untuk perbandingan case-insensitive)
+        excluded_set: set = set()
+        if excluded_tokens:
+            excluded_set = {t.lower() for t in excluded_tokens}
+
+        # Tokenize envelope
+        raw_tokens = _CLUE_TOKEN_PATTERN.findall(raw_text.lower())
+        meaningful_tokens: List[str] = []
+        seen: set = set()
+        for t in raw_tokens:
+            if len(t) < min_token_len:
+                continue
+            if t in low_info_set:
+                continue
+            if t in excluded_set:
+                continue
+            if t in seen:
+                continue
+            seen.add(t)
+            meaningful_tokens.append(t)
+
+        if not meaningful_tokens:
+            return []
+
+        # Limit tokens dalam satu clue
+        limited_tokens = meaningful_tokens[:max_clues]
+
+        return [AssociationClue(
+            clue_type=ClueType.POSITIVE,
+            tokens=limited_tokens,
+            source="user_prompt",
+            strength=0.75,  # Current intent = stronger than accumulated
+        )]

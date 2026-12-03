@@ -900,6 +900,39 @@ class AssociationConstants:
     # Nilai ini untuk observability saja, bukan perhitungan.
     EXCLUSION_PENALTY: Final[float] = 1.0
 
+    # ==========================================
+    # [BATCH N.2.1] SEMANTIC METADATA HINT RESOLUTION
+    # ==========================================
+    # Resolver hint mengevaluasi 4 kelompok evidence per kandidat:
+    #   1. title/key similarity  (title / fragment_key)
+    #   2. helper similarity     (helper_description / fragment_helper_description)
+    #   3. aggregated similarity (aggregated_helper_description)
+    #   4. token/identity        (token_profile / representative_tokens)
+    #
+    # Hasilnya confidence per kandidat, lalu keputusan diambil dari
+    # confidence kandidat terbaik DAN selisihnya terhadap kandidat kedua.
+    # Bukan satu threshold universal (sesuai dokumentasi N.2.1).
+
+    # Confidence minimum agar hint dianggap cocok ke suatu target.
+    # DIPERTAHANKAN dari perilaku partial matching lama (ratio >= 0.5),
+    # bukan angka baru — upgrade matching ke semantic tanpa menggeser floor.
+    HINT_SEMANTIC_MIN_MATCH: Final[float] = 0.50
+
+    # Margin minimum antara confidence kandidat terbaik dan kandidat kedua.
+    # Di bawah margin ini → AMBIGUOUS → hint TIDAK di-resolve secara paksa.
+    # "Jika dua kandidat mempunyai confidence yang terlalu dekat, hasil
+    #  tetap unresolved."
+    HINT_SEMANTIC_AMBIGUITY_MARGIN: Final[float] = 0.10
+
+    # Bobot relatif 4 kelompok evidence. Total = 1.00.
+    # title/key & token = identitas langsung (bobot lebih besar);
+    # helper & aggregated = deskripsi pendukung.
+    # Bobot ini adalah kontrak scoring semantic, bukan koefisien kalibrasi
+    # lintas-sumber (itu tetap wilayah L.7).
+    HINT_TITLE_WEIGHT: Final[float] = 0.30
+    HINT_TOKEN_WEIGHT: Final[float] = 0.30
+    HINT_HELPER_WEIGHT: Final[float] = 0.20
+    HINT_AGGREGATED_WEIGHT: Final[float] = 0.20
 
 @dataclass(frozen=True)
 class HF_CMConfig:
@@ -939,3 +972,4 @@ class HF_CMConfig:
     association: Final[AssociationConstants] = AssociationConstants()
 
 CONFIG: Final[HF_CMConfig] = HF_CMConfig()
+
